@@ -329,9 +329,20 @@ fn render_kps_hud(ctx: &egui::Context, hs: &HudShared) {
     if hud_close_requested(ctx, &hs.events) {
         return;
     }
-    // 开了键雨 / 按键弹跳就按 ~60fps 重绘，全静态时退回 25fps ——
-    // 动画只在有东西动的时候才烧帧
-    let anim_ms = if cfg.kps_show_rain || cfg.kps_key_bounce { 16 } else { 40 };
+    // 节拍分三档，只在「真的有东西在动」时才烧 60fps：
+    // - 键雨/弹跳关闭：40ms（25fps）足够刷新数字；
+    // - 开了动画但当前完全静止（无雨条、无 glow 淡出、无按住）：退回 100ms，
+    //   挂机时不再每秒空烧 60 帧；第一个按键事件会经输入侧 request_repaint 立即唤醒；
+    // - 有可见动画（雨条在飘 / 按键在发光 / 有键按住）：16ms（~60fps）。
+    let animating = (cfg.kps_show_rain && kd.rain.iter().any(|r| !r.is_empty()))
+        || kd.key_infos.iter().any(|k| k.held || k.glow > 0.0);
+    let anim_ms = if !(cfg.kps_show_rain || cfg.kps_key_bounce) {
+        40
+    } else if animating {
+        16
+    } else {
+        100
+    };
     ctx.request_repaint_after(Duration::from_millis(anim_ms));
 
     // 背景与外框都跟随 kps_hud_opacity：调到 0 时整块底板与边框消失，
@@ -550,13 +561,16 @@ fn paint_kps_key_cell(
         );
     }
     let resp = ui.interact(rect, ui.id().with(("kps_key", idx)), Sense::hover());
-    resp.on_hover_text(format!(
-        "{}: {} · {} {}",
-        k.name,
-        k.hits,
-        fmt_kps(k.kps, kd.method),
-        s.kps_label
-    ));
+    // 惰性求值：鼠标没悬停时不做 format!（84 键 × 60fps 下每秒省数千次分配）
+    resp.on_hover_ui(|ui| {
+        ui.label(format!(
+            "{}: {} · {} {}",
+            k.name,
+            k.hits,
+            fmt_kps(k.kps, kd.method),
+            s.kps_label
+        ));
+    });
 }
 
 /// HUD 设置窗里的一个深底白字复选框：改了就把动作位标脏。
@@ -1302,14 +1316,41 @@ impl App {
 
     /// 悬浮窗设置改动后：同步到共享状态（原子量 / KPS 跟踪器）并落盘。
     /// 只改自己关心的字段、不整份覆盖 —— 托盘可能刚改过别的设置（例如开机启动）。
+    ///
+    /// 落盘走 500ms 防抖：拖动滑杆（DragValue）期间 changed() 每帧都为 true，
+    /// 若每帧都 persist 就是「TOML 序列化 + 写临时文件 + fsync + rename + KWin 链路」每帧一遍。
+    /// 立即生效的部分（原子量 / KPS 跟踪器 / KWin 脚本）不受影响，照常每帧同步。
     fn apply_hud_cfg(&mut self) {
         self.sync_hud_runtime();
-        self.persist_hud_cfg();
+        // 共享配置（托盘/主面板/HUD 三方共读的那份）照旧立即更新：
+        // 它不落盘，只是内存同步，代价可忽略，且“改完立刻生效”的语义不能退化。
+        self.publish_hud_cfg();
+        // 只有磁盘写入延后：拖到停下 500ms 后才真正写；帧循环 flush_hud_persist 到点执行。
+        self.hud_persist_deadline = Some(Instant::now() + Duration::from_millis(500));
         self.sync_hud_kwin_scripts();
         // KDE/Wayland：置顶完全靠 KWin 规则，winit 那个开关是空实现。
         // 所以改了「始终置顶」必须同步把规则里的 above 两行增/删。
         #[cfg(target_os = "linux")]
         crate::kwin::set_hud_above_public(self.cfg.hud_always_on_top);
+    }
+
+    /// 立即把 HUD 配置写盘（关闭设置窗 / 退出 / 关 HUD 时调用，不等防抖）。
+    pub(crate) fn flush_hud_persist(&mut self) {
+        if self.hud_persist_deadline.take().is_some() {
+            // 独立的 HUD 位置保存路径可能刚更新过共享配置；先取回最新副本，
+            // 避免 persist_hud_cfg 用较旧的 self.cfg 把新位置覆盖回去。
+            self.cfg = self.cfg_shared.lock().clone();
+            self.persist_hud_cfg();
+        }
+    }
+
+    /// 帧循环调用：防抖到点了就落盘。
+    pub(crate) fn tick_hud_persist(&mut self) {
+        if let Some(deadline) = self.hud_persist_deadline {
+            if Instant::now() >= deadline {
+                self.flush_hud_persist();
+            }
+        }
     }
 
     /// 把窗口时长 / KPS 方法推到运行中的共享状态（下一帧 HUD 立刻按新值算）。
@@ -1325,8 +1366,14 @@ impl App {
         kps.set_method(crate::stats::KpsMethod::from_config(&self.cfg.kps_method));
     }
 
-    /// 落盘：面板里的副本一起更新（别把新设置覆盖回去），再写回配置文件。
+    /// 落盘：把内存副本同步给面板/共享配置，再写回配置文件。
     fn persist_hud_cfg(&mut self) {
+        self.publish_hud_cfg();
+        let _ = self.cfg_shared.lock().save(&self.cfg_path);
+    }
+
+    /// 只更新内存中的共享配置与面板副本，不碰磁盘。
+    fn publish_hud_cfg(&mut self) {
         copy_hud_fields(&self.cfg, &mut self.edit);
         self.edit.layout.keyboard_layout = self.cfg.layout.keyboard_layout.clone();
         let mut cfg = self.cfg_shared.lock();
@@ -1370,7 +1417,6 @@ impl App {
         cfg.kps_keep_in_screen = self.cfg.kps_keep_in_screen;
         cfg.hud_lock_pos = self.cfg.hud_lock_pos;
         cfg.hud_always_on_top = self.cfg.hud_always_on_top;
-        let _ = cfg.save(&self.cfg_path);
     }
 
     /// KDE/Wayland：屏幕内限制的开关或记忆位置变了，要重载 HUD 监听脚本（幂等，没变就跳过）。
@@ -1585,7 +1631,8 @@ impl App {
         }
         if act.close_settings {
             self.apm_cfg_open = false;
-            self.apply_hud_cfg(); // 关闭时兜底落盘
+            self.apply_hud_cfg(); // 关闭时兜底：同步运行时状态
+            self.flush_hud_persist(); // 并立即落盘，不等防抖
         }
     }
 
@@ -2283,6 +2330,7 @@ impl App {
         if act.close_settings {
             self.kps_cfg_open = false;
             self.apply_hud_cfg();
+            self.flush_hud_persist(); // 关闭设置窗立即落盘
         }
     }
     #[cfg(any(test, feature = "softshot"))]
@@ -2386,7 +2434,42 @@ impl App {
         infos.first().map(|k| (k.held, k.glow)).unwrap_or((false, 0.0))
     }
 
-    /// APM 胶囊条最近一次下发的窗口尺寸（测试用）
+    /// 测试：模拟一次 HUD 数值改动，返回配置文件此刻是否已存在。
+    #[cfg(feature = "softshot")]
+    #[allow(dead_code)]
+    pub(crate) fn debug_apply_hud_cfg_and_check_saved(&mut self, apm_window_secs: u32) -> bool {
+        self.cfg.apm_window_secs = apm_window_secs;
+        self.apply_hud_cfg();
+        self.cfg_path.exists()
+    }
+
+    /// 测试：执行一次到点检查。expire_now 把截止时间拨到过去以模拟拖动结束。
+    /// 返回 (待保存状态是否已消费, 配置文件内容)。
+    #[cfg(feature = "softshot")]
+    #[allow(dead_code)]
+    pub(crate) fn debug_tick_hud_persist(&mut self, expire_now: bool) -> (bool, Option<String>) {
+        if expire_now {
+            self.hud_persist_deadline = Some(Instant::now() - Duration::from_millis(1));
+        }
+        self.tick_hud_persist();
+        let text = std::fs::read_to_string(&self.cfg_path).ok();
+        (self.hud_persist_deadline.is_none(), text)
+    }
+
+    /// 测试：读共享配置里的 APM 窗口值（验证"运行值立即生效"）。
+    #[cfg(feature = "softshot")]
+    #[allow(dead_code)]
+    pub(crate) fn debug_shared_apm_window_secs(&self) -> u32 {
+        self.cfg_shared.lock().apm_window_secs
+    }
+
+    /// 测试：走真实 save_all 路径，验证强制 flush 不覆盖新位置。
+    #[cfg(feature = "softshot")]
+    #[allow(dead_code)]
+    pub(crate) fn debug_save_all(&mut self) {
+        self.save_all();
+    }
+
     #[cfg(feature = "softshot")]
     #[allow(dead_code)]
     pub(crate) fn debug_apm_hud_size(&self) -> (f32, f32) {

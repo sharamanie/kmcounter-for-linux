@@ -419,15 +419,18 @@ fn run_app(cfg_path: PathBuf, stats_path: PathBuf) {
     }
 
     let (cfg, first_run) = Config::load(&cfg_path);
-    let mut store = Store::load(&stats_path);
+    let (mut store, loaded_existing) = Store::load_with_status(&stats_path);
 
-    // 应用历史保留天数
+    // 正常存档且没有清理出变化时，跳过启动时那次 700KB+ 全量写 + fsync。
+    // 首次运行 / 损坏恢复仍立即写回，保留原有的存档建立与损坏留档语义。
     let purged = store.purge(cfg.history_days_clamped());
     if purged > 0 {
         log::info!("已清理 {purged} 天过期历史数据");
     }
-    if let Err(e) = store.save(&stats_path) {
-        log::error!("统计数据保存失败: {e}");
+    if purged > 0 || !loaded_existing {
+        if let Err(e) = store.save(&stats_path) {
+            log::error!("统计数据保存失败: {e}");
+        }
     }
 
     // 屏幕物理尺寸（用于鼠标移动距离换算）

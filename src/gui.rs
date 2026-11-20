@@ -394,6 +394,9 @@ pub struct App {
     flags: Arc<crate::controller::UiFlags>,
     exiting: bool,
     last_save: Instant,
+    /// HUD 设置改动的落盘防抖：拖动滑杆期间每帧都 dirty，但只在停下 500ms 后真正写盘。
+    /// Some(deadline) 表示有一笔待落盘的 HUD 配置；帧循环到点或退出/关窗时 flush。
+    hud_persist_deadline: Option<Instant>,
     // 快照（避免每帧加锁）
     snap: Store,
     snap_today: String,
@@ -530,6 +533,11 @@ impl App {
         autostart_state: Arc<std::sync::atomic::AtomicBool>,
     ) -> Self {
         let cfg = cfg_shared.lock().clone();
+        // 输入事件从独立线程到达；只注册一次 egui 唤醒回调，供 HUD 节能降帧即时恢复。
+        {
+            let wake_ctx = egui_ctx.clone();
+            shared.set_wake(Box::new(move || wake_ctx.request_repaint()));
+        }
         let (has_cjk, lang) = Self::install_theme(egui_ctx, &cfg);
         let (flags, tray_available, tray_tx) = Self::start_tray_controller(
             egui_ctx,
@@ -564,6 +572,7 @@ impl App {
             flags,
             exiting: false,
             last_save: Instant::now(),
+            hud_persist_deadline: None,
             snap,
             snap_today,
             view_idx: Self::env_usize("KMCOUNTER_VIEW_IDX").unwrap_or(0),
@@ -867,6 +876,7 @@ impl App {
     }
 
     fn save_all(&mut self) {
+        self.flush_hud_persist(); // 有未落盘的 HUD 配置改动先补齐（防抖未到期也强制写）
         // 先清 dirty 再取快照：清标记与取快照之间到达的输入会包含在快照里，
         // 快照之后到达的输入会重新置 dirty（等下一轮保存），不会像“先快照后清标记”那样被漏掉
         self.shared.dirty.store(false, Ordering::Relaxed);

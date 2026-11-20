@@ -21,6 +21,7 @@ impl App {
         self.sync_main_hidden(ctx);
         self.run_startup_debug_hooks(ctx);
         self.apply_tray_requests();
+        self.tick_hud_persist(); // HUD 设置落盘防抖到点检查
         self.run_periodic_tasks();
     }
 

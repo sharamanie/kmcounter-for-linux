@@ -409,6 +409,35 @@ mod tests {
         headless_app_with_cfg(store, Config::default())
     }
 
+    /// 独立临时目录的离屏 App：观察配置文件写入行为的测试用它，
+    /// 避免与同进程其他测试共用 kmc_ui_test_<pid> 目录而互相污染。
+    fn headless_app_isolated(tag: &str, store: Store) -> (App, egui::Context) {
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("kmc_iso_{tag}_{}_{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = Config::default();
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        let (mm_w, mm_h) = crate::resolve_screen_mm(&cfg);
+        let shared = Shared::new(store, mm_w, mm_h);
+        shared.set_input_status(true, String::new());
+        shared.screen_px_w.store(crate::resolve_screen_px_w(&cfg), Ordering::Relaxed);
+        let cfg_shared = Arc::new(parking_lot::Mutex::new(cfg));
+        let app = App::new(
+            &ctx,
+            shared,
+            cfg_shared,
+            dir.join("config.toml"),
+            dir.join("stats.json"),
+            dir.join("show.request"),
+            false,
+            None,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        (app, ctx)
+    }
+
     /// 指定配置构造离屏 App。刻意不读环境变量：进程级环境变量在并行测试里会互相串
     /// （调用方需要演示配置时自己加载好传进来）。
     fn headless_app_with_cfg(store: Store, cfg: Config) -> (App, egui::Context) {
@@ -827,6 +856,43 @@ mod tests {
         app.toggle_apm_hud();
         assert!(!app.hud_apm_show);
         assert_eq!(app.debug_hud_pos(true), Some((88.0, 999.0)));
+    }
+
+    /// 拖动 HUD 数值设置只标脏，不能在每一帧都创建/重写配置文件。
+    #[test]
+    fn hud_slider_changes_are_debounced_before_persisting() {
+        let (mut app, _ctx) = headless_app_isolated("debounce", Store::default());
+        assert!(!app.debug_apply_hud_cfg_and_check_saved(77), "dirty 帧不应立即写盘");
+        assert_eq!(app.debug_shared_apm_window_secs(), 77, "运行值应立即同步到共享配置");
+        let (consumed, text) = app.debug_tick_hud_persist(false);
+        assert!(!consumed, "500ms 未到仍应保持待保存状态");
+        assert!(text.is_none(), "防抖期间仍不应写盘");
+
+        // 测试不能真的拖 500ms：把截止时间拨到过去，模拟拖动停止后的帧。
+        let (consumed, text) = app.debug_tick_hud_persist(true);
+        assert!(consumed, "到期后应消费待保存状态");
+        let saved = text.expect("到期后应补一次落盘");
+        assert!(saved.contains("apm_window_secs = 77"), "落盘值应是最新设置");
+        // 到点后再查一次不应重复写（防抖状态已消费）
+        let (consumed_again, _) = app.debug_tick_hud_persist(false);
+        assert!(consumed_again, "没有新的待保存状态");
+    }
+
+    /// 退出/关窗强制保存时，不能用过期的 App 配置覆盖刚写入的 HUD 位置。
+    #[test]
+    fn hud_forced_flush_preserves_new_position() {
+        let (mut app, _ctx) = headless_app_isolated("flush", Store::default());
+        app.hud_kps_show = true;
+        app.debug_set_hud_seen(false, (250.0, 340.0));
+        app.toggle_kps_hud(); // 独立位置路径已把新位置写进 cfg_shared
+        assert_eq!(app.debug_hud_pos(false), Some((250.0, 340.0)), "前提：位置已落盘");
+        // 制造一笔待保存的数值改动：此时 self.cfg 比 cfg_shared 旧（位置在后者里更新过）。
+        app.debug_apply_hud_cfg_and_check_saved(66);
+        assert_eq!(app.debug_shared_apm_window_secs(), 66, "内存里应已生效");
+        // 强制 flush 会先用 cfg_shared 刷新 self.cfg，绝不能用旧位置盖掉新位置。
+        app.debug_save_all();
+        assert_eq!(app.debug_hud_pos(false), Some((250.0, 340.0)), "flush 不得覆盖新位置");
+        assert_eq!(app.debug_shared_apm_window_secs(), 66);
     }
 
     /// 量一下 104 真实布局下的 KPS 悬浮窗尺寸（每行 21 个键 + 宽键）。

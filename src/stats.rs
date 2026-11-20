@@ -1287,6 +1287,13 @@ fn migrate_other_system_keys(b: &mut BucketStats) {
 
 impl Store {
     pub fn load(path: &Path) -> Store {
+        Self::load_with_status(path).0
+    }
+
+    /// 除加载 Store 外，还返回是否成功读取并解析了既有存档。
+    /// 启动方据此保留「首次运行 / 损坏恢复立即写回」的既有行为，同时避免每次启动
+    /// 都把完全未变的正常存档重写一遍。
+    pub fn load_with_status(path: &Path) -> (Store, bool) {
         crate::fsutil::clean_stale_tmp(path);
         match std::fs::read(path) {
             Ok(bytes) => match serde_json::from_slice::<Store>(&bytes) {
@@ -1304,7 +1311,7 @@ impl Store {
                         // 读进来时清掉，否则总计视图里该小时会被永久画成作废
                         h.invalid = false;
                     }
-                    s
+                    (s, true)
                 }
                 Err(e) => {
                     // 损坏留档（带时间戳，不覆盖以前的留档）后重新开始统计
@@ -1315,10 +1322,10 @@ impl Store {
                         ),
                         None => log::warn!("统计数据解析失败({e})，且留档失败，从头开始统计"),
                     }
-                    Store::default()
+                    (Store::default(), false)
                 }
             },
-            Err(_) => Store::default(),
+            Err(_) => (Store::default(), false),
         }
     }
 
@@ -1493,6 +1500,10 @@ pub struct Shared {
     pub input_ok: AtomicBool,
     /// 输入捕获的状态说明（警告信息）
     pub input_msg: Mutex<String>,
+    /// 日期字符串缓存：同一秒内的输入事件复用日期，避免每事件 chrono 格式化。
+    date_cache: Mutex<(i64, String)>,
+    /// 输入事件到 GUI 的唤醒回调：HUD 静止降帧后，首个事件立即恢复动画。
+    wake: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
 impl Shared {
@@ -1516,6 +1527,8 @@ impl Shared {
             ui_hidden: AtomicBool::new(false),
             input_ok: AtomicBool::new(false),
             input_msg: Mutex::new(String::new()),
+            date_cache: Mutex::new((0, today.clone())),
+            wake: Mutex::new(None),
         })
     }
 
@@ -1524,12 +1537,34 @@ impl Shared {
         *self.input_msg.lock() = msg;
     }
 
+    /// 主窗口取得 egui::Context 后注册唤醒回调。
+    pub fn set_wake(&self, f: Box<dyn Fn() + Send>) {
+        *self.wake.lock() = Some(f);
+    }
+
+    /// 输入事件到达时唤醒 GUI；闭包只发送 egui 唤醒请求，不在此持锁渲染。
+    pub fn wake_ui(&self) {
+        if let Some(f) = &*self.wake.lock() {
+            f();
+        }
+    }
+
     /// 跨夜/跨小时滚动：刷新 today 与 hour（输入线程每收到一个事件调用一次）。
     /// 返回日期是否变化（跨夜需要清理与整轮快照刷新）。
     pub fn rollover_if_needed(&self) -> bool {
-        let now = Local::now();
-        let date = now.format("%Y%m%d").to_string();
-        self.hour.store(now.hour(), Ordering::Relaxed);
+        // 同一秒内的重复事件直接复用缓存的日期串，不再每事件做 chrono 换算 + 分配。
+        let epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let mut cache = self.date_cache.lock();
+        if cache.0 != epoch {
+            let now = Local::now();
+            *cache = (epoch, now.format("%Y%m%d").to_string());
+            self.hour.store(now.hour(), Ordering::Relaxed);
+        }
+        let date = cache.1.clone();
+        drop(cache);
         let mut t = self.today.lock();
         if *t != date {
             *t = date.clone();

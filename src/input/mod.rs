@@ -28,6 +28,8 @@ pub fn spawn_applier(shared: Arc<Shared>) -> Sender<InEvent> {
         .name("kmcounter-applier".into())
         .spawn(move || {
             while let Ok(ev) = rx.recv() {
+                // HUD 静止时可能处于 100ms 节能节拍；事件到达立即唤醒，动画不掉起步帧。
+                shared.wake_ui();
                 // 「按住 / 松开」：只更新悬浮窗的长按点亮状态 —— 不计次、不落盘、不触发跨夜滚动
                 if let InEvent::Hold { name, down } = &ev {
                     shared.kps.lock().set_held(name, *down);
