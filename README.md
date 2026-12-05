@@ -128,7 +128,8 @@ Cargo 特性开关：Linux 侧 `cargo build --features softshot` 可在无 GPU �
 ### 运行
 
 ```bash
-kmcounter          # 常驻运行（托盘 + 统计窗口）
+kmcounter              # 常驻运行（托盘 + 统计窗口）
+kmcounter --minimized  # 静默纯后台守护（仅托盘/悬浮窗，关闭主窗口后释放 GUI/显卡内存）
 ```
 
 ## 命令行
@@ -142,6 +143,7 @@ kmcounter --import INI   导入原版 KMCounter 的 KMCounter.ini（UTF-16/UTF-8
                             已存在的日期不会覆盖，原版 [total] 与逐日数据不一致时不采用
 kmcounter --reset        重置数据（1=仅今日 2=清空全部）
 kmcounter --config PATH  指定配置文件路径（stats.json 存放在同目录）
+kmcounter --minimized    启动为纯后台守护进程，不主动弹出主界面
 kmcounter --version      显示版本
 kmcounter --help         显示帮助
 ```
@@ -209,7 +211,7 @@ kps_window_ms = 1000   # KPS 滑动窗口大小（毫秒，200~5000）。数值 
 kps_keys = "Q, W, E, R" # KPS 监控按键（逗号分隔，速率只统计这些键）。
                        # 换行 = 分行；空项 = 空位；数字前缀 = 宽度倍数（1.5H、4H）
                        # 例：  E,R,Q,W,T,\nY,U,I,O,P,\nA,S,D,F,G,\nH,J
-kps_key_count = 4      # 监控键数量（1~26）；默认键位取 qwertyuiopasdfghjklzxcvbnm 的前 N 个
+kps_key_count = 4      # 监控键数量（1~104）；支持按数量记忆自定义键表，命中标准配列键数时自动切布局
 kps_show_hits = true   # KPS 悬浮窗是否显示按键累计敲击次数
 kps_show_max = true    # KPS 悬浮窗是否显示 Max 峰值手速
 kps_show_avg = true    # KPS 悬浮窗是否显示平均 KPS（自上次重置起）
@@ -218,7 +220,7 @@ kps_scale = 100        # KPS 悬浮窗缩放（60~400，%）
 apm_scale = 100        # APM 胶囊条缩放（60~400，%）
 apm_keep_in_screen = true   # APM：拖出屏幕自动推回
 kps_keep_in_screen = true   # KPS：同上
-kps_auto_width = false # KPS 键格自适应键宽：最后一行平分整行宽度（如 H,J → 各 2.5 格）
+kps_auto_width = false # KPS 键格自适应键宽：每一行各自平分整行宽度（如 H,J → 各 2.5 格；含显式宽度倍数的行跳过）
 kps_method = "hard"    # KPS 计算方式：hard（硬算）| sensitive（灵敏，对齐 osu-kps）
 kps_show_buttons = true # 显示按键格子
 kps_show_stats = true  # 显示统计信息（当前 / Max / 平均）
@@ -315,7 +317,7 @@ KMCOUNTER_SHOT_STATS=/tmp/demo/stats.json KMCOUNTER_SHOT_DIR=/tmp/shots \
 - **Wayland 的窗口限制**（winit 平台限制，非本程序可绕过）：程序无法隐藏窗口，点关闭按钮改为最小化。在 **KDE** 上程序会配合自动写入的 KWin 规则（`skip_taskbar = true`）实现「只在托盘」：窗口不进任务栏、不进 Alt-Tab，托盘点击/二次启动时用 KWin 脚本自动恢复窗口。非 KDE 的 Wayland 桌面没有可用的「跳过任务栏」协议，窗口会留在任务栏，恢复请点任务栏条目
 - 规则写入 `~/.config/kwinrulesrc`（首次修改前备份为 `.bak`，只增删带 `KMCounter-rs (auto)` / `KMCounter-rs HUD (auto)` 标记的两条规则，不影响你的其他规则）；关闭 `skip_taskbar` 即两条一起自动移除。HUD 那条规则（标题含 `KMC -` 的窗口）额外带 `above=true` **强制置顶**，弥补 Wayland 下 winit 的 `always_on_top` 空实现；两个悬浮窗的设置窗口标题同样是 `KMC - …`，因此也跟随这条规则（置顶、不进任务栏/Alt-Tab）；呼出/收起窗口的 KWin 脚本只作用于**主窗口**，不会去动悬浮窗与设置窗口
 - 显示器物理尺寸从 DRM 的 EDID 自动读取，无法读取时可在设置中手动指定
-- 统计界面基于 OpenGL（eframe/glow）
+- 统计界面按需独立运行在 `--ui` 子进程中（基于 OpenGL / eframe/glow）：仅打开主界面或悬浮窗时按需启动，关闭即释放显卡驱动栈与中文字库；守护进程端纯无头常驻（可搭配 `--minimized` 实现无界面后台统计，常驻仅约十余 MB RSS）
 
 ### Windows
 
