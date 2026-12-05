@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 pub fn today_string() -> String {
@@ -1468,9 +1468,26 @@ impl Store {
     }
 }
 
+/// 输入事件触发的界面唤醒目标：区分独立 KPS 悬浮窗与主窗口，避免后台空烧 ROOT 重绘。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WakeTarget {
+    /// 主窗口（仅在主窗口未收起或键位捕获中时唤醒，非捕获态自带节流）
+    Root,
+    /// KPS 悬浮窗独立视口（键雨/按住发光动画 0 延迟起步，不拖主窗口重绘）
+    KpsHud,
+}
+
+fn monotonic_ms_nonzero() -> u64 {
+    static BOOT: OnceLock<Instant> = OnceLock::new();
+    let base = BOOT.get_or_init(Instant::now);
+    base.elapsed().as_millis() as u64 + 1
+}
+
 /// 输入线程与 GUI 之间的共享状态
 pub struct Shared {
     pub store: Mutex<Store>,
+    /// Store 内容版本号：每次写入统计或清理后自增，GUI 据此判断是否有新数据需要克隆快照
+    pub store_rev: AtomicU64,
     /// 当前日期（跨夜由任意一方滚动）
     pub today: Mutex<String>,
     /// 当前小时 0-23（随每次输入事件刷新，供分时统计落桶）
@@ -1487,6 +1504,8 @@ pub struct Shared {
     pub kps_window_ms: AtomicU32,
     /// 「设置键位」捕获模式：为 true 时输入线程把每个动作的键名推进 `kps_capture_buf`
     pub kps_capture_active: AtomicBool,
+    /// KPS 悬浮窗当前是否显示（供输入线程按需只唤醒 KPS 视口）
+    pub hud_kps_active: AtomicBool,
     /// 捕获到的键名（按发生顺序，最多留 26 个）
     pub kps_capture_buf: Mutex<Vec<String>>,
     /// 主显示器宽度（像素），用于像素→米换算
@@ -1494,7 +1513,7 @@ pub struct Shared {
     /// 主显示器物理宽度（毫米），启动时解析
     pub screen_w_mm: AtomicU32,
     pub screen_h_mm: AtomicU32,
-    /// 窗口是否处于“收起”状态（Wayland 下 1x1 收缩）
+    /// 窗口是否处于“收起”状态（Wayland 下 32x32 停放）
     pub ui_hidden: AtomicBool,
     /// 输入捕获是否正常工作
     pub input_ok: AtomicBool,
@@ -1502,8 +1521,10 @@ pub struct Shared {
     pub input_msg: Mutex<String>,
     /// 日期字符串缓存：同一秒内的输入事件复用日期，避免每事件 chrono 格式化。
     date_cache: Mutex<(i64, String)>,
-    /// 输入事件到 GUI 的唤醒回调：HUD 静止降帧后，首个事件立即恢复动画。
-    wake: Mutex<Option<Box<dyn Fn() + Send>>>,
+    /// 上一次以非紧急方式唤醒主窗口的单调时间戳（ms，用于对快速连击节流）
+    last_root_wake_ms: AtomicU64,
+    /// 输入事件到 GUI 的唤醒回调：仅在有可见接收端且非纯鼠标移动时触发。
+    wake: Mutex<Option<Box<dyn Fn(WakeTarget) + Send>>>,
 }
 
 impl Shared {
@@ -1518,8 +1539,10 @@ impl Shared {
             apm_window_secs: AtomicU32::new(60),
             kps_window_ms: AtomicU32::new(1000),
             kps_capture_active: AtomicBool::new(false),
+            hud_kps_active: AtomicBool::new(false),
             kps_capture_buf: Mutex::new(Vec::new()),
             store: Mutex::new(store),
+            store_rev: AtomicU64::new(0),
             dirty: AtomicBool::new(false),
             screen_px_w: AtomicU32::new(0),
             screen_w_mm: AtomicU32::new(screen_w_mm),
@@ -1528,6 +1551,7 @@ impl Shared {
             input_ok: AtomicBool::new(false),
             input_msg: Mutex::new(String::new()),
             date_cache: Mutex::new((0, today.clone())),
+            last_root_wake_ms: AtomicU64::new(0),
             wake: Mutex::new(None),
         })
     }
@@ -1537,15 +1561,56 @@ impl Shared {
         *self.input_msg.lock() = msg;
     }
 
+    /// 记录统计变更版本号（供渲染线程判断是否需要刷新 Store 快照）
+    pub fn bump_store_rev(&self) {
+        self.store_rev.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// 读取当前统计变更版本号
+    pub fn store_rev(&self) -> u64 {
+        self.store_rev.load(Ordering::Relaxed)
+    }
+
     /// 主窗口取得 egui::Context 后注册唤醒回调。
-    pub fn set_wake(&self, f: Box<dyn Fn() + Send>) {
+    pub fn set_wake(&self, f: Box<dyn Fn(WakeTarget) + Send>) {
         *self.wake.lock() = Some(f);
     }
 
-    /// 输入事件到达时唤醒 GUI；闭包只发送 egui 唤醒请求，不在此持锁渲染。
-    pub fn wake_ui(&self) {
+    /// 输入事件按需唤醒 UI：
+    /// - 纯鼠标移动 / 滚轮 (`affects_kps == false`) 绝不唤醒（避免高回报率鼠标空烧渲染线程）；
+    /// - 仅 KPS HUD 显示中且无主窗口/捕获需求时，只唤醒独立 KPS 视口，不惊动主窗口；
+    /// - 主窗口收起且无 KPS HUD / 捕获需求时，直接无锁返回（0 次重绘）。
+    pub fn wake_for_input(&self, affects_kps: bool) {
+        if !affects_kps {
+            return;
+        }
+        let kps_on = self.hud_kps_active.load(Ordering::Relaxed);
+        let capturing = self.kps_capture_active.load(Ordering::Relaxed);
+        let main_visible = !self.ui_hidden.load(Ordering::Relaxed);
+        if !kps_on && !capturing && !main_visible {
+            return;
+        }
+        if kps_on {
+            self.wake_target(WakeTarget::KpsHud, true);
+        }
+        if capturing {
+            self.wake_target(WakeTarget::Root, true);
+        } else if main_visible {
+            self.wake_target(WakeTarget::Root, false);
+        }
+    }
+
+    fn wake_target(&self, target: WakeTarget, force: bool) {
+        if target == WakeTarget::Root && !force {
+            let now = monotonic_ms_nonzero();
+            let prev = self.last_root_wake_ms.load(Ordering::Relaxed);
+            if prev != 0 && now.saturating_sub(prev) < 150 {
+                return;
+            }
+            self.last_root_wake_ms.store(now, Ordering::Relaxed);
+        }
         if let Some(f) = &*self.wake.lock() {
-            f();
+            f(target);
         }
     }
 
@@ -2315,6 +2380,45 @@ mod tests {
         assert!(!info2[0].held, "LCtrl 松开后应不再 held");
         assert!(info2[1].held, "RCtrl 仍按着");
         assert!(info2[2].held, "RCtrl 仍按着时合并名 Ctrl 应保持 held");
+    }
+
+    #[test]
+    fn wake_for_input_filters_idle_and_mouse_move_events() {
+        let shared = Shared::new(Store::default(), 0, 0);
+        let calls: Arc<Mutex<Vec<WakeTarget>>> = Arc::new(Mutex::new(Vec::new()));
+        {
+            let calls = calls.clone();
+            shared.set_wake(Box::new(move |target| calls.lock().push(target)));
+        }
+
+        // 1. 停放且无 KPS HUD 时，按键与鼠标移动都不应唤醒任何视口
+        shared.ui_hidden.store(true, Ordering::Relaxed);
+        shared.hud_kps_active.store(false, Ordering::Relaxed);
+        shared.wake_for_input(false);
+        shared.wake_for_input(true);
+        assert!(calls.lock().is_empty(), "后台停放且无 HUD 时不应触发重绘");
+
+        // 2. 仅开启 KPS HUD 时：鼠标移动不唤醒，按键只唤醒 KpsHud 不唤醒 Root
+        shared.hud_kps_active.store(true, Ordering::Relaxed);
+        shared.wake_for_input(false);
+        assert!(calls.lock().is_empty(), "纯鼠标移动不应唤醒 KPS HUD");
+        shared.wake_for_input(true);
+        assert_eq!(*calls.lock(), vec![WakeTarget::KpsHud]);
+
+        // 3. 键位捕获开启时应立即唤醒 Root
+        calls.lock().clear();
+        shared.hud_kps_active.store(false, Ordering::Relaxed);
+        shared.kps_capture_active.store(true, Ordering::Relaxed);
+        shared.wake_for_input(true);
+        assert_eq!(*calls.lock(), vec![WakeTarget::Root]);
+
+        // 4. 主窗口可见（非捕获态）时连续按键只节流唤醒一次 Root
+        calls.lock().clear();
+        shared.kps_capture_active.store(false, Ordering::Relaxed);
+        shared.ui_hidden.store(false, Ordering::Relaxed);
+        shared.wake_for_input(true);
+        shared.wake_for_input(true);
+        assert_eq!(calls.lock().len(), 1, "连续按键对可见主窗口应节流唤醒");
     }
 }
 

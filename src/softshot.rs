@@ -3027,4 +3027,44 @@ mod tests {
         canvas.save_ppm(&ppm).unwrap();
         println!("[softshot] → {} ({}x{})", ppm.display(), canvas.w, canvas.h);
     }
+
+    #[test]
+    fn parked_skips_heavy_ui_and_defers_snapshot_until_unparked() {
+        let (mut app, ctx) = headless_app(store_with_days(3));
+        app.hud_apm_show = false;
+        app.hud_kps_show = false;
+        drive(&mut app, &ctx, 1260.0, 900.0, 3, vec![]);
+        let visible_texts = frame_texts(&ctx, &mut app, 1260.0, 900.0);
+        assert!(!visible_texts.is_empty(), "正常显示时应绘制主界面文案");
+        assert_eq!(
+            app.next_root_repaint_interval(&ctx, false),
+            std::time::Duration::from_millis(500)
+        );
+
+        // 停放（收起到托盘）：不画重界面、空闲刷新间隔拉长到 60s
+        app.debug_set_ui_hidden(true);
+        drive(&mut app, &ctx, 32.0, 32.0, 2, vec![]);
+        let parked_texts = frame_texts(&ctx, &mut app, 32.0, 32.0);
+        assert!(parked_texts.is_empty(), "停放期间不应绘制主界面文案：{parked_texts:?}");
+        assert_eq!(
+            app.next_root_repaint_interval(&ctx, true),
+            std::time::Duration::from_secs(60)
+        );
+
+        // 停放期间有新输入写入 Store：不克隆整份 Store
+        let shared = app.debug_shared();
+        let today = crate::stats::today_string();
+        shared.store.lock().bump_key(&today, 10, 5);
+        shared.bump_store_rev();
+        drive(&mut app, &ctx, 32.0, 32.0, 2, vec![]);
+        let (snap_rev, live_rev) = app.debug_snap_revs();
+        assert_ne!(snap_rev, live_rev, "停放期间不应克隆 Store 快照");
+
+        // 呼出（解除停放）：立即补齐最新快照并恢复绘制
+        app.debug_set_ui_hidden(false);
+        drive(&mut app, &ctx, 1260.0, 900.0, 1, vec![]);
+        let (snap_rev2, live_rev2) = app.debug_snap_revs();
+        assert_eq!(snap_rev2, live_rev2, "解除停放那一帧应立即同步最新 Store");
+        assert!(!frame_texts(&ctx, &mut app, 1260.0, 900.0).is_empty());
+    }
 }

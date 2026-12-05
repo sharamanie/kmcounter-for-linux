@@ -37,8 +37,11 @@ pub(crate) struct HudSeen {
 pub(crate) struct HudShared {
     /// 实时统计（按键 / 点击 / 距离 / KPS 跟踪器）
     pub shared: Arc<Shared>,
-    /// 配置快照（只读；改动总在主窗口侧发生，恢复后自然同步回来）
-    pub cfg: Config,
+    /// 配置快照（Arc 共享，只读；配置不变时不重复克隆整份 Config）
+    pub cfg: Arc<Config>,
+    /// 预解析的 KPS 键格布局与监控键名列表（避免 60fps 渲染时逐帧解析 kps_keys 文本）
+    pub kps_layout: Arc<crate::config::KpsKeyLayout>,
+    pub kps_keys: Arc<[String]>,
     /// 今天的日期键（统计查询用）
     pub today: String,
     /// 界面语言（HUD 上的文字）
@@ -180,17 +183,34 @@ impl App {
         }
     }
 
+    /// 仅在 `self.cfg` 实际变化时重建共享 `Arc<Config>` 与解析后的 KPS 键表缓存。
+    fn ensure_hud_caches(&mut self) {
+        if *self.cached_hud_cfg != self.cfg {
+            if self.cached_hud_cfg.kps_keys != self.cfg.kps_keys
+                || self.cached_hud_cfg.kps_key_count != self.cfg.kps_key_count
+            {
+                let layout = Arc::new(self.cfg.kps_key_layout());
+                self.cached_kps_keys = layout.names().into();
+                self.cached_kps_layout = layout;
+            }
+            self.cached_hud_cfg = Arc::new(self.cfg.clone());
+        }
+    }
+
     pub(crate) fn show_apm_hud(&mut self, ctx: &egui::Context, _s: &'static Strings) {
         // 先 drain 视口回传的事件（最小化期间堆积的也一并处理），可能把 hud_apm_show 关掉
         self.drain_hud_events(ctx, true);
         if !self.hud_apm_show {
             return;
         }
+        self.ensure_hud_caches();
 
         let vp_id = egui::ViewportId::from_hash_of("kmc_apm_hud");
         let hs = HudShared {
             shared: self.shared.clone(),
-            cfg: self.cfg.clone(),
+            cfg: self.cached_hud_cfg.clone(),
+            kps_layout: self.cached_kps_layout.clone(),
+            kps_keys: self.cached_kps_keys.clone(),
             today: self.snap_today.clone(),
             lang: self.lang,
             events: self.hud_apm_events.clone(),
@@ -278,13 +298,15 @@ impl App {
         if !self.hud_kps_show {
             return;
         }
+        self.ensure_hud_caches();
 
         let vp_id = egui::ViewportId::from_hash_of("kmc_kps_hud");
-        let layout = self.cfg.kps_key_layout();
-        let m = kps_hud_metrics(&self.cfg, &layout);
+        let m = kps_hud_metrics(&self.cfg, &self.cached_kps_layout);
         let hs = HudShared {
             shared: self.shared.clone(),
-            cfg: self.cfg.clone(),
+            cfg: self.cached_hud_cfg.clone(),
+            kps_layout: self.cached_kps_layout.clone(),
+            kps_keys: self.cached_kps_keys.clone(),
             today: self.snap_today.clone(),
             lang: self.lang,
             events: self.hud_kps_events.clone(),
@@ -312,12 +334,12 @@ impl App {
 fn render_kps_hud(ctx: &egui::Context, hs: &HudShared) {
     log_hud_alive("KPS");
     let s = strings(hs.lang);
-    let cfg = &hs.cfg;
-    let layout = cfg.kps_key_layout();
-    let keys_list = layout.names(); // 键名走布局解析：去掉宽度前缀 / 空位 / 换行
+    let cfg: &Config = &hs.cfg;
+    let layout: &crate::config::KpsKeyLayout = &hs.kps_layout;
+    let keys_list: &[String] = &hs.kps_keys;
     let kps_w = hs.shared.kps_window_ms.load(Ordering::Relaxed);
-    let m = kps_hud_metrics(cfg, &layout);
-    let kd = kps_hud_data(hs, cfg, &keys_list, kps_w);
+    let m = kps_hud_metrics(cfg, layout);
+    let kd = kps_hud_data(hs, cfg, keys_list, kps_w);
 
     // 尺寸变化时下发命令。**必须连 min/max 一起改**：with_resizable(false) 在 winit 里会把
     // min==max 锁成初始尺寸，只发 InnerSize 会被这个约束挡住（"每行键数"改了窗口不长、第二行看不见）。
@@ -372,7 +394,7 @@ fn render_kps_hud(ctx: &egui::Context, hs: &HudShared) {
                 );
                 // 把键格的实际列宽传过去：雨条必须跟键格用同一套排布，
                 // 否则雨滴不在键格上（用户反馈「严重错位」）。
-                super::rain::paint_kps_rain(ui, rain_area, &layout, &m, &kd, cfg, content.width());
+                super::rain::paint_kps_rain(ui, rain_area, layout, &m, &kd, cfg, content.width());
                 Rect::from_min_max(
                     Pos2::new(content.left(), content.top() + m.rain_h),
                     content.max,
@@ -383,7 +405,7 @@ fn render_kps_hud(ctx: &egui::Context, hs: &HudShared) {
 
             // ---- 键格（按布局分行 / 空位 / 宽度倍数；**每行缝隙等宽、左右对称**）----
             if cfg.kps_show_buttons {
-                paint_kps_key_cells(ui, body, &layout, &m, &kd, cfg, s);
+                paint_kps_key_cells(ui, body, layout, &m, &kd, cfg, s);
             }
 
             // 缩放系数（度量里所有长度都按它算，这里用来算小间隙）
@@ -903,19 +925,26 @@ fn hud_apply_size(
 
 /// 把本帧看到的位置 / 显示器尺寸回写给主窗口（位置记忆 / 限制在屏幕内用）。
 fn hud_report_seen(ctx: &egui::Context, slot: &Arc<parking_lot::Mutex<HudSeen>>) {
-    let vp = ctx.input(|i| i.viewport().clone());
+    let (pos, monitor) = ctx.input(|i| {
+        let vp = i.viewport();
+        (
+            vp.outer_rect.map(|r| (r.min.x, r.min.y)),
+            vp.monitor_size.map(|mm| (mm.x, mm.y)),
+        )
+    });
     let mut seen = slot.lock();
-    seen.pos = vp.outer_rect.map(|r| (r.min.x, r.min.y));
-    seen.monitor = vp.monitor_size.map(|mm| (mm.x, mm.y));
+    seen.pos = pos;
+    seen.monitor = monitor;
 }
 
-/// 用户关掉了悬浮窗：推事件给主窗口去改开关（这里自己不退出）。
+/// 用户关掉了悬浮窗：推事件给主窗口去改开关，并立刻唤醒 ROOT 消费。
 fn hud_close_requested(
     ctx: &egui::Context,
     events: &Arc<parking_lot::Mutex<Vec<HudEvent>>>,
 ) -> bool {
     if ctx.input(|i| i.viewport().close_requested()) {
         events.lock().push(HudEvent::Close);
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
         return true;
     }
     false
@@ -946,6 +975,8 @@ fn hud_background_gestures(
     }
     if resp.clicked_by(egui::PointerButton::Secondary) {
         hs.events.lock().push(HudEvent::OpenSettings);
+        // 主窗口停放期间自唤醒较慢，右键开设置窗需要立刻唤醒 ROOT
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
     resp.on_hover_text(hint);
 }
@@ -2797,6 +2828,12 @@ pub(crate) struct HudPosState {
     restored: u8,
     /// 等待「安静下来」再落盘的候选位置：(位置, 首次出现时刻)
     pending: Option<((f32, f32), Instant)>,
+}
+
+impl HudPosState {
+    pub(crate) fn is_pending(&self) -> bool {
+        self.pending.is_some()
+    }
 }
 
 /// 两点间的切比雪夫距离（判断「位置变没变」用，防抖动抖到亚像素）

@@ -186,6 +186,8 @@ pub fn start(shared: Arc<Shared>) {
                 shared.screen_px_w.store(1920, std::sync::atomic::Ordering::Relaxed);
             }
 
+            // 复用的临时事件缓冲，避免高回报率鼠标移动时每批都堆分配
+            let mut events: Vec<evdev::InputEvent> = Vec::with_capacity(64);
             loop {
                 // 处理热插拔
                 while let Ok(path) = hotplug_rx.try_recv() {
@@ -216,7 +218,7 @@ pub fn start(shared: Arc<Shared>) {
                     continue;
                 }
 
-                // fds 与 devs 一一对应
+                // fds 与 devs 一一对应（作用域留在循环内，以免与下方的设备列表重组冲突）
                 let mut fds: Vec<nix::poll::PollFd> = Vec::with_capacity(devs.len());
                 for (_, d) in devs.iter() {
                     let fd = d.device.as_raw_fd();
@@ -227,7 +229,8 @@ pub fn start(shared: Arc<Shared>) {
                     ));
                 }
 
-                match nix::poll::poll(&mut fds, 250u16) {
+                let poll_res = nix::poll::poll(&mut fds, 250u16);
+                match poll_res {
                     Ok(0) => continue,
                     Ok(_) => {}
                     Err(e) => {
@@ -248,22 +251,23 @@ pub fn start(shared: Arc<Shared>) {
                         _ => {}
                     }
                 }
+                drop(fds); // 结束对 devs 的借用后再对 devs[i] 可变处理
 
                 for i in ready {
                     let (_, dev) = &mut devs[i];
                     // 先把事件收下来再处理：fetch_events 借用了设备，
                     // 借用要在后面的 flush_motion（&mut dev）之前结束
-                    let mut events: Vec<evdev::InputEvent> = Vec::new();
+                    events.clear();
                     if let Err(e) = dev.device.fetch_events().map(|it| events.extend(it)) {
                         if e.kind() == ErrorKind::WouldBlock {
-                            events = Vec::new();
+                            events.clear();
                         } else {
                             dev.flush_motion(&sink); // 掉线前最后一段位移别丢
                             dead.push(i);
                             continue;
                         }
                     }
-                    for ev in events {
+                    for &ev in &events {
                         handle_event(dev, ev, &sink);
                     }
                     // 兜底：批次的最后一帧可能没有 SYN_REPORT 收尾

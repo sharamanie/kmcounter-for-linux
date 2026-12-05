@@ -15,8 +15,13 @@ use super::*;
 
 impl App {
     pub(crate) fn sync_config_and_flags(&mut self, ctx: &egui::Context) {
-        // ---- 同步共享配置（托盘控制线程可能已修改，如开机启动）----
-        self.cfg = self.cfg_shared.lock().clone();
+        // ---- 同步共享配置（托盘控制线程可能已修改，如开机启动）；未变时不重克隆堆字段 ----
+        {
+            let shared_cfg = self.cfg_shared.lock();
+            if *shared_cfg != self.cfg {
+                self.cfg = shared_cfg.clone();
+            }
+        }
 
         self.sync_main_hidden(ctx);
         self.run_startup_debug_hooks(ctx);
@@ -72,28 +77,73 @@ impl App {
         }
     }
 
-    /// 定时任务：跨夜滚动 / 清理 / 保存 / 快照刷新。
-    ///
-    /// 快照做了节流：带分时明细后 store 明显变大，避免每帧整份克隆。
+    /// 定时任务：跨夜滚动 / 清理 / 保存。
     fn run_periodic_tasks(&mut self) {
         // ---- 定时任务：跨夜滚动 / 清理 / 保存 ----
         if self.shared.rollover_if_needed() {
             let days = self.cfg.history_days_clamped();
             self.shared.store.lock().purge(days);
+            self.shared.bump_store_rev();
             self.snap_today = self.shared.today.lock().clone();
             self.title_dirty = true;
         }
         if self.shared.dirty.load(Ordering::Relaxed) && self.last_save.elapsed() > Duration::from_secs(30) {
             self.save_all();
         }
+    }
 
-        // ---- 快照刷新（节流：带分时明细后 store 明显变大，避免每帧整份克隆）----
-        let today_changed = self.snap_today != *self.shared.today.lock();
-        if (self.shared.dirty.load(Ordering::Relaxed) && self.last_snapshot.elapsed() > Duration::from_millis(400))
+    /// 按需刷新 Store 快照：
+    /// - 窗口停放收在托盘期间绝不克隆整份多日 Store，仅保持 `snap_today` 同步供 HUD 使用；
+    /// - 刚解除停放或可见且版本号确实变化时才克隆（仍保持 400ms 节流）。
+    pub(crate) fn refresh_snapshot_if_needed(&mut self, parked: bool, unparked_now: bool) {
+        let shared_today = self.shared.today.lock().clone();
+        let today_changed = self.snap_today != shared_today;
+        if today_changed {
+            self.snap_today = shared_today;
+            self.title_dirty = true;
+        }
+        if parked {
+            return;
+        }
+        let rev = self.shared.store_rev();
+        let rev_changed = rev != self.last_snap_rev;
+        if unparked_now
             || today_changed
+            || (rev_changed && self.last_snapshot.elapsed() > Duration::from_millis(400))
         {
             self.refresh_snapshot();
             self.last_snapshot = Instant::now();
+        }
+    }
+
+    /// 计算主窗口下一次定时自唤醒的间隔：
+    /// - 可见或 HUD 设置窗打开：500ms（统计面板实时刷新）；
+    /// - 停放中但有待落盘防抖 / 正在压缩到 32x32：200~250ms；
+    /// - 停放中但有悬浮窗开启：等待稳定位置落盘时 300ms，否则 1000ms 轻量检查；
+    /// - 停放中且无任何悬浮窗/设置窗：退到 60s（彻底消除后台空唤醒）。
+    pub(crate) fn next_root_repaint_interval(&self, ctx: &egui::Context, parked: bool) -> Duration {
+        if !parked || self.apm_cfg_open || self.kps_cfg_open || self.screenshot_prefix.is_some() {
+            return Duration::from_millis(500);
+        }
+        if let Some(deadline) = self.hud_persist_deadline {
+            return deadline
+                .saturating_duration_since(Instant::now())
+                .clamp(Duration::from_millis(50), Duration::from_millis(500));
+        }
+        if window::is_wayland() {
+            let (actual_w, actual_h) = Self::current_inner_size(ctx);
+            if actual_w > window::PARK_SIZE + 4.0 || actual_h > window::PARK_SIZE + 4.0 {
+                return Duration::from_millis(200);
+            }
+        }
+        if self.hud_apm_show || self.hud_kps_show {
+            if self.apm_pos.is_pending() || self.kps_pos.is_pending() {
+                Duration::from_millis(300)
+            } else {
+                Duration::from_millis(1000)
+            }
+        } else {
+            Duration::from_secs(60)
         }
     }
 

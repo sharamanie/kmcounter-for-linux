@@ -104,9 +104,9 @@ fn save_only(shared: &Arc<Shared>, cfg: &Arc<Mutex<Config>>, stats_path: &Path, 
     let _ = cfg.lock().save(cfg_path);
 }
 
-/// ksmserver 轮询间隔：桌面等待窗口关闭的超时是数十秒，一秒内发现足够快
+/// ksmserver 轮询间隔：桌面等待窗口关闭的超时是数十秒，1 秒轮询 + 连续 2 次（~2 秒）足够快
 #[cfg(target_os = "linux")]
-const KSMSERVER_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const KSMSERVER_POLL_INTERVAL: Duration = Duration::from_millis(1000);
 /// 连续读到多少次"正在关闭"才退出（防单次读数抖动）
 #[cfg(target_os = "linux")]
 const SHUTTING_DOWN_STREAK: u8 = 2;
@@ -133,16 +133,29 @@ fn shutting_down_streak(streak: &mut u8, reading: bool, need: u8) -> bool {
 
 #[cfg(target_os = "linux")]
 pub fn spawn_guard(shared: Arc<Shared>, cfg: Arc<Mutex<Config>>, stats_path: PathBuf, cfg_path: PathBuf) {
+    // 复用同一条用户总线 / 系统总线连接（zbus Connection 内部基于共享异步执行器，Clone 线程安全），
+    // 避免 5 个监听各自新建 socket 与 zbus::Connection 后台线程。
+    let session_conn = match zbus::blocking::Connection::session() {
+        Ok(c) => Some(c),
+        Err(e) => {
+            log::warn!("连接用户总线失败，注销时可能被桌面提示等待：{e}");
+            None
+        }
+    };
+    let system_conn = match zbus::blocking::Connection::system() {
+        Ok(c) => Some(c),
+        Err(e) => {
+            log::warn!("连接系统总线失败，关机时可能被桌面提示等待：{e}");
+            None
+        }
+    };
+
     // 注销提示监听（用户总线）：Plasma 要注销时会拉起 org.kde.LogoutPrompt
-    {
+    if let Some(conn) = session_conn.clone() {
         let (shared, cfg, stats_path, cfg_path) = (shared.clone(), cfg.clone(), stats_path.clone(), cfg_path.clone());
         std::thread::Builder::new()
             .name("kmcounter-logout".into())
             .spawn(move || {
-                let Ok(conn) = zbus::blocking::Connection::session() else {
-                    log::warn!("连接用户总线失败，注销时可能被桌面提示等待");
-                    return;
-                };
                 let Ok(proxy) = zbus::blocking::Proxy::new(&conn, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus") else {
                     return;
                 };
@@ -174,12 +187,11 @@ pub fn spawn_guard(shared: Arc<Shared>, cfg: Arc<Mutex<Config>>, stats_path: Pat
     // 窗口处于"仅托盘"（最小化）时，桌面在注销/关机流程里发给我们窗口的关闭请求到不了，
     // 于是桌面停在"正在等待 …关闭"、约 20 秒后强杀进程。这个状态与窗口是否显示无关；
     // 用户取消注销时桌面会复位它（resetLogout），所以连续读到就可以放心退出。
-    {
+    if let Some(conn) = session_conn {
         let (shared, cfg, stats_path, cfg_path) = (shared.clone(), cfg.clone(), stats_path.clone(), cfg_path.clone());
         std::thread::Builder::new()
             .name("kmcounter-ksmserver".into())
             .spawn(move || {
-                let Ok(conn) = zbus::blocking::Connection::session() else { return };
                 let Ok(proxy) = ksmserver_proxy(&conn) else {
                     log::debug!("没有 ksmserver（非 KDE 会话），跳过会话关闭轮询");
                     return;
@@ -211,12 +223,11 @@ pub fn spawn_guard(shared: Arc<Shared>, cfg: Arc<Mutex<Config>>, stats_path: Pat
     }
 
     // 会话状态轮询：State 变成 closing 说明会话正在终止
-    {
+    if let Some(conn) = system_conn.clone() {
         let (shared, cfg, stats_path, cfg_path) = (shared.clone(), cfg.clone(), stats_path.clone(), cfg_path.clone());
         std::thread::Builder::new()
             .name("kmcounter-sessionstate".into())
             .spawn(move || {
-                let Ok(conn) = zbus::blocking::Connection::system() else { return };
                 let Ok(manager) = zbus::blocking::Proxy::new(&conn, "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager") else {
                     return;
                 };
@@ -232,7 +243,7 @@ pub fn spawn_guard(shared: Arc<Shared>, cfg: Arc<Mutex<Config>>, stats_path: Pat
                 };
                 let mut last = String::new();
                 loop {
-                    std::thread::sleep(Duration::from_millis(1000));
+                    std::thread::sleep(Duration::from_millis(2000));
                     let Ok(state) = session.get_property::<String>("State") else { continue };
                     if state != last {
                         log::debug!("logind 会话状态: {last} → {state}");
@@ -284,67 +295,63 @@ pub fn spawn_guard(shared: Arc<Shared>, cfg: Arc<Mutex<Config>>, stats_path: Pat
     // 休眠监听线程要用同一批句柄，先克隆一份
     let (shared2, cfg2, stats_path2, cfg_path2) = (shared.clone(), cfg.clone(), stats_path.clone(), cfg_path.clone());
 
-    std::thread::Builder::new()
-        .name("kmcounter-session".into())
-        .spawn(move || {
-            let conn = match zbus::blocking::Connection::system() {
-                Ok(c) => c,
-                Err(e) => {
-                    log::warn!("连接系统总线失败，关机时可能被桌面提示等待：{e}");
-                    return;
+    if let Some(conn) = system_conn.clone() {
+        std::thread::Builder::new()
+            .name("kmcounter-session".into())
+            .spawn(move || {
+                let proxy = match zbus::blocking::Proxy::new(
+                    &conn,
+                    "org.freedesktop.login1",
+                    "/org/freedesktop/login1",
+                    "org.freedesktop.login1.Manager",
+                ) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        log::warn!("订阅 logind 失败：{e}");
+                        return;
+                    }
+                };
+                match proxy.receive_signal("PrepareForShutdown") {
+                    Ok(signals) => {
+                        log::debug!("已订阅 logind 关机/重启信号");
+                        for msg in signals {
+                            let going_down: bool = msg.body().deserialize().unwrap_or(false);
+                            if going_down {
+                                save_and_exit(&shared, &cfg, &stats_path, &cfg_path, "系统即将关机/重启");
+                            } else {
+                                log::info!("关机/重启已取消");
+                            }
+                        }
+                    }
+                    Err(e) => log::warn!("监听 logind 关机信号失败：{e}"),
                 }
-            };
-            let proxy = match zbus::blocking::Proxy::new(
-                &conn,
-                "org.freedesktop.login1",
-                "/org/freedesktop/login1",
-                "org.freedesktop.login1.Manager",
-            ) {
-                Ok(p) => p,
-                Err(e) => {
-                    log::warn!("订阅 logind 失败：{e}");
+            })
+            .ok();
+    }
+
+    // 休眠信号单独一个线程（阻塞式信号迭代器一次只能听一个）
+    if let Some(conn) = system_conn {
+        std::thread::Builder::new()
+            .name("kmcounter-sleep".into())
+            .spawn(move || {
+                let Ok(proxy) = zbus::blocking::Proxy::new(
+                    &conn,
+                    "org.freedesktop.login1",
+                    "/org/freedesktop/login1",
+                    "org.freedesktop.login1.Manager",
+                ) else {
                     return;
-                }
-            };
-            match proxy.receive_signal("PrepareForShutdown") {
-                Ok(signals) => {
-                    log::debug!("已订阅 logind 关机/重启信号");
+                };
+                if let Ok(signals) = proxy.receive_signal("PrepareForSleep") {
                     for msg in signals {
-                        let going_down: bool = msg.body().deserialize().unwrap_or(false);
-                        if going_down {
-                            save_and_exit(&shared, &cfg, &stats_path, &cfg_path, "系统即将关机/重启");
-                        } else {
-                            log::info!("关机/重启已取消");
+                        if msg.body().deserialize().unwrap_or(false) {
+                            save_only(&shared2, &cfg2, &stats_path2, &cfg_path2, "系统即将休眠");
                         }
                     }
                 }
-                Err(e) => log::warn!("监听 logind 关机信号失败：{e}"),
-            }
-        })
-        .ok();
-
-    // 休眠信号单独一个线程（阻塞式信号迭代器一次只能听一个）
-    std::thread::Builder::new()
-        .name("kmcounter-sleep".into())
-        .spawn(move || {
-            let Ok(conn) = zbus::blocking::Connection::system() else { return };
-            let Ok(proxy) = zbus::blocking::Proxy::new(
-                &conn,
-                "org.freedesktop.login1",
-                "/org/freedesktop/login1",
-                "org.freedesktop.login1.Manager",
-            ) else {
-                return;
-            };
-            if let Ok(signals) = proxy.receive_signal("PrepareForSleep") {
-                for msg in signals {
-                    if msg.body().deserialize().unwrap_or(false) {
-                        save_only(&shared2, &cfg2, &stats_path2, &cfg_path2, "系统即将休眠");
-                    }
-                }
-            }
-        })
-        .ok();
+            })
+            .ok();
+    }
 }
 
 #[cfg(not(target_os = "linux"))]

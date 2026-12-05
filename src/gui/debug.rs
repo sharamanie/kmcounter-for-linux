@@ -218,6 +218,18 @@ impl App {
         self.shared.ui_hidden.store(hidden, Ordering::Relaxed);
     }
 
+    #[cfg(feature = "softshot")]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn debug_snap_revs(&self) -> (u64, u64) {
+        (self.last_snap_rev, self.shared.store_rev())
+    }
+
+    #[cfg(feature = "softshot")]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn debug_shared(&self) -> Arc<Shared> {
+        self.shared.clone()
+    }
+
     /// 导航行日期标题的固定宽度（测试核对区间文字放得下）
     #[cfg(feature = "softshot")]
     #[cfg_attr(not(test), allow(dead_code))]

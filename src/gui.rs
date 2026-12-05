@@ -413,8 +413,14 @@ pub struct App {
     rank_only_selected: bool,
     /// 分时视图：None = 整天/总计，Some(h) = 只看 0-23 时
     hour_sel: Option<u8>,
-    /// 上次刷新快照的时间（带小时明细后 store 更大，按需节流克隆）
+    /// 上一次刷新快照时看到的 Store 版本号（未变化时不重克隆整库）
+    last_snap_rev: u64,
+    /// 上一次刷新快照的时间（带小时明细后 store 更大，按需节流克隆）
     last_snapshot: Instant,
+    /// 缓存供 HUD 独立视口共享的只读配置与解析后 KPS 键表（配置未变时不重复克隆与解析）
+    cached_hud_cfg: Arc<Config>,
+    cached_kps_layout: Arc<crate::config::KpsKeyLayout>,
+    cached_kps_keys: Arc<[String]>,
     /// 分时分布条在屏幕上的矩形（本帧绘制时记录，供离屏交互测试使用）
     strip_rect: Rect,
     /// 趋势图区域（点击跳转日期时用来换算桶位置，测试也会读）
@@ -533,10 +539,14 @@ impl App {
         autostart_state: Arc<std::sync::atomic::AtomicBool>,
     ) -> Self {
         let cfg = cfg_shared.lock().clone();
-        // 输入事件从独立线程到达；只注册一次 egui 唤醒回调，供 HUD 节能降帧即时恢复。
+        // 输入事件从独立线程到达；只注册一次 egui 唤醒回调，按需唤醒主窗口或独立 KPS 视口。
         {
             let wake_ctx = egui_ctx.clone();
-            shared.set_wake(Box::new(move || wake_ctx.request_repaint()));
+            let kps_vp_id = egui::ViewportId::from_hash_of("kmc_kps_hud");
+            shared.set_wake(Box::new(move |target| match target {
+                crate::stats::WakeTarget::Root => wake_ctx.request_repaint(),
+                crate::stats::WakeTarget::KpsHud => wake_ctx.request_repaint_of(kps_vp_id),
+            }));
         }
         let (has_cjk, lang) = Self::install_theme(egui_ctx, &cfg);
         let (flags, tray_available, tray_tx) = Self::start_tray_controller(
@@ -552,7 +562,11 @@ impl App {
         let hud_kps_events_dbg = Self::spawn_debug_schedulers(egui_ctx, &shared, &flags, cfg.keep_on_top);
         let (start_page, more_open, start_minimized, help_open) = Self::startup_panels();
         let snap = (*shared.store.lock()).clone();
+        let last_snap_rev = shared.store_rev();
         let snap_today = shared.today.lock().clone();
+        let cached_hud_cfg = Arc::new(cfg.clone());
+        let cached_kps_layout = Arc::new(cfg.kps_key_layout());
+        let cached_kps_keys: Arc<[String]> = cached_kps_layout.names().into();
         let welcome = first_run && !cfg.welcome_shown;
         let view_days = Self::initial_view_days(&snap, &snap_today);
 
@@ -586,7 +600,11 @@ impl App {
             rank_only_selected: false,
             granularity: Self::initial_granularity(),
             hour_sel: Self::env_usize("KMCOUNTER_HOUR").filter(|h| *h < 24).map(|h| h as u8),
+            last_snap_rev,
             last_snapshot: Instant::now(),
+            cached_hud_cfg,
+            cached_kps_layout,
+            cached_kps_keys,
             strip_rect: Rect::NOTHING,
             last_view_idx: 1,
             rank_chart_rect: Rect::NOTHING,
@@ -870,6 +888,7 @@ impl App {
 
     fn refresh_snapshot(&mut self) {
         self.snap = (*self.shared.store.lock()).clone();
+        self.last_snap_rev = self.shared.store_rev();
         self.snap_today = self.shared.today.lock().clone();
         self.rebuild_view_days();
         self.title_dirty = true;
@@ -1017,20 +1036,38 @@ impl App {
             // 真正退出：eframe 会随即销毁窗口，这帧之后的步骤都没有意义
             return;
         }
-        self.update_title(ctx, s);
+        // 让输入线程感知 KPS 悬浮窗是否开着：关着时（且主窗口收起）直接跳过所有输入唤醒
+        self.shared
+            .hud_kps_active
+            .store(self.hud_kps_show, Ordering::Relaxed);
         self.poll_hud_flags(ctx, s);
+
+        let parked_now = window::is_parked(&self.shared);
+        let unparked_now = self.was_parked && !parked_now;
+        self.refresh_snapshot_if_needed(parked_now, unparked_now);
+
+        if !parked_now {
+            self.update_title(ctx, s);
+        }
         self.adapt_window_size(ctx);
-        self.reset_rank_range_on_total();
-        self.handle_navigation_keys(ctx);
-        self.draw_ui(ctx, s);
-        self.debug_take_screenshots(ctx);
-        // 日历是浮层：必须最后画，才能盖在内容区之上
-        if self.cal_open {
-            self.show_calendar(ctx, s);
+
+        if !parked_now || self.screenshot_prefix.is_some() {
+            self.reset_rank_range_on_total();
+            self.handle_navigation_keys(ctx);
+            self.draw_ui(ctx, s);
+            self.debug_take_screenshots(ctx);
+            // 日历是浮层：必须最后画，才能盖在内容区之上
+            if self.cal_open {
+                self.show_calendar(ctx, s);
+            }
+        } else {
+            // Wayland 下主窗口「停放」时缩成 32x32 全透明且压在底层，跳过全量热力图/表格/图表绘制
+            egui::CentralPanel::default()
+                .frame(egui::Frame::none())
+                .show(ctx, |_| {});
         }
         self.debug_layout_log(ctx);
-        // 500ms 一帧足够（统计数据由采集线程更新，界面只需要刷新节拍）
-        ctx.request_repaint_after(Duration::from_millis(500));
+        ctx.request_repaint_after(self.next_root_repaint_interval(ctx, parked_now));
     }
 
     /// 右上角 "?" 打开的「悬浮窗设置说明」：把 APM / KPS 两个设置窗里的说明集中到一处。

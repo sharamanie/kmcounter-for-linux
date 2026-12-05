@@ -28,8 +28,20 @@ pub fn spawn_applier(shared: Arc<Shared>) -> Sender<InEvent> {
         .name("kmcounter-applier".into())
         .spawn(move || {
             while let Ok(ev) = rx.recv() {
-                // HUD 静止时可能处于 100ms 节能节拍；事件到达立即唤醒，动画不掉起步帧。
-                shared.wake_ui();
+                // 纯鼠标移动/滚轮不影响 KPS 键雨或按键发光，绝不抢着唤醒渲染线程
+                let affects_kps = matches!(
+                    &ev,
+                    InEvent::Hold { .. }
+                        | InEvent::Key(_)
+                        | InEvent::KeyOther(_)
+                        | InEvent::Mouse(
+                            MouseEv::LeftUp
+                                | MouseEv::RightUp
+                                | MouseEv::MiddleUp
+                                | MouseEv::XUp
+                        )
+                );
+                shared.wake_for_input(affects_kps);
                 // 「按住 / 松开」：只更新悬浮窗的长按点亮状态 —— 不计次、不落盘、不触发跨夜滚动
                 if let InEvent::Hold { name, down } = &ev {
                     shared.kps.lock().set_held(name, *down);
@@ -87,6 +99,7 @@ pub fn spawn_applier(shared: Arc<Shared>) -> Sender<InEvent> {
                     }
                 }
                 drop(store);
+                shared.bump_store_rev();
                 shared.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         })
