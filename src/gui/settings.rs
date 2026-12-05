@@ -401,6 +401,7 @@ impl App {
         ui.horizontal(|ui| {
             // 退出放在设置里（左下角，离保存/取消远一些，避免误触）
             if ui.button(s.menu_exit).clicked() {
+                self.quit_app = true;
                 self.exiting = true;
             }
             self.settings_export_button(ui, s);
@@ -423,7 +424,14 @@ impl App {
         if !ui.button(s.export_btn).clicked() {
             return;
         }
-        let store = self.shared.store.lock().clone();
+        if self.shared.rpc().is_some() {
+            self.refresh_snapshot();
+        }
+        let store = if self.shared.rpc().is_some() {
+            self.snap.clone()
+        } else {
+            self.shared.store.lock().clone()
+        };
         let shared = self.shared.clone();
         let dir = self
             .cfg_path
@@ -501,7 +509,9 @@ impl App {
         {
             let mut cfg = self.cfg_shared.lock();
             *cfg = self.edit.clone();
-            let _ = cfg.save(&self.cfg_path);
+            if self.shared.rpc().is_none() {
+                let _ = cfg.save(&self.cfg_path);
+            }
         }
         self.cfg = self.edit.clone();
     }
@@ -512,9 +522,28 @@ impl App {
         self.hud_kps_show = self.cfg.hud_kps_show;
         // 设置里改了 HUD 开关：同步托盘菜单的 ✔
         self.push_hud_state();
+        self.apply_language();
+        if let Some(rpc) = self.shared.rpc() {
+            if apm_window_changed {
+                self.shared.apm_window_secs.store(self.cfg.apm_window_secs, Ordering::Relaxed);
+            }
+            if kps_window_changed {
+                self.shared.kps_window_ms.store(self.cfg.kps_window_ms, Ordering::Relaxed);
+            }
+            rpc.update_config(
+                self.cfg.clone(),
+                true,
+                false,
+                false,
+                None,
+                true,
+                Some(self.lang),
+                true,
+            );
+            return;
+        }
         // 监控键变化立刻生效（KPS 速率只统计这些键）
         self.shared.kps.lock().set_monitored(&self.cfg.kps_key_list());
-        self.apply_language();
         if apm_window_changed {
             self.shared.apm_window_secs.store(self.cfg.apm_window_secs, Ordering::Relaxed);
         }
@@ -547,7 +576,9 @@ impl App {
         } else {
             0.0
         };
-        self.shared.store.lock().limits = crate::stats::HourLimits::from_config(&self.cfg, ppm);
+        if self.shared.rpc().is_none() {
+            self.shared.store.lock().limits = crate::stats::HourLimits::from_config(&self.cfg, ppm);
+        }
     }
 }
 

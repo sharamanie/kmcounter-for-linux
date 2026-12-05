@@ -292,7 +292,7 @@ pub struct KpsGroup {
 }
 
 /// 一组键的实时状态
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct KpsGroupInfo {
     pub name: String,
     /// 组内累计击打次数
@@ -334,7 +334,7 @@ pub fn parse_kps_groups(spec: &str) -> Vec<KpsGroup> {
 }
 
 /// 监控按键的实时状态
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct KpsKeyInfo {
     pub name: String,
     /// 累计击打次数
@@ -349,7 +349,7 @@ pub struct KpsKeyInfo {
 }
 
 /// KPS 计算方式（对齐 osu-kps 的「硬算 / 灵敏」）
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub enum KpsMethod {
     /// 硬算：数统计窗口内的击键次数（稳定）
     #[default]
@@ -1488,6 +1488,8 @@ pub struct Shared {
     pub store: Mutex<Store>,
     /// Store 内容版本号：每次写入统计或清理后自增，GUI 据此判断是否有新数据需要克隆快照
     pub store_rev: AtomicU64,
+    /// Store 结构版本号（全天清理 / 重置某日 / 阈值变化时自增，提示远端 UI 拉全量快照而非增量）
+    pub structure_rev: AtomicU64,
     /// 当前日期（跨夜由任意一方滚动）
     pub today: Mutex<String>,
     /// 当前小时 0-23（随每次输入事件刷新，供分时统计落桶）
@@ -1525,6 +1527,13 @@ pub struct Shared {
     last_root_wake_ms: AtomicU64,
     /// 输入事件到 GUI 的唤醒回调：仅在有可见接收端且非纯鼠标移动时触发。
     wake: Mutex<Option<Box<dyn Fn(WakeTarget) + Send>>>,
+    /// `--ui` 独立界面进程连回后台守护进程的 RPC 客户端；单进程/离屏测试为 None。
+    pub ipc: OnceLock<Arc<crate::ipc::UiRpc>>,
+    /// `--ui` 模式下从守护进程同步到的 KWin HUD 坐标上报与主窗最小化标记。
+    pub remote_kwin_reports: Mutex<[Option<(f32, f32, bool)>; 2]>,
+    pub remote_main_hidden: AtomicBool,
+    /// `--ui` 模式下缓存的最新实时 APM 摘要：(today_keys, today_clicks, today_dist_m, cur_apm, peak_apm)
+    pub remote_apm_live: Mutex<(u64, u64, f64, u32, u32)>,
 }
 
 impl Shared {
@@ -1543,6 +1552,7 @@ impl Shared {
             kps_capture_buf: Mutex::new(Vec::new()),
             store: Mutex::new(store),
             store_rev: AtomicU64::new(0),
+            structure_rev: AtomicU64::new(0),
             dirty: AtomicBool::new(false),
             screen_px_w: AtomicU32::new(0),
             screen_w_mm: AtomicU32::new(screen_w_mm),
@@ -1553,6 +1563,10 @@ impl Shared {
             date_cache: Mutex::new((0, today.clone())),
             last_root_wake_ms: AtomicU64::new(0),
             wake: Mutex::new(None),
+            ipc: OnceLock::new(),
+            remote_kwin_reports: Mutex::new([None, None]),
+            remote_main_hidden: AtomicBool::new(false),
+            remote_apm_live: Mutex::new((0, 0, 0.0, 0, initial_peak)),
         })
     }
 
@@ -1561,14 +1575,34 @@ impl Shared {
         *self.input_msg.lock() = msg;
     }
 
+    /// `--ui` 子进程接入后绑定 RPC 客户端（只初始化一次，无锁读取）。
+    pub fn set_rpc(&self, rpc: Arc<crate::ipc::UiRpc>) {
+        let _ = self.ipc.set(rpc);
+    }
+
+    /// 若当前处于 `--ui` 独立界面进程，返回到守护进程的 RPC 句柄。
+    pub fn rpc(&self) -> Option<&Arc<crate::ipc::UiRpc>> {
+        self.ipc.get()
+    }
+
     /// 记录统计变更版本号（供渲染线程判断是否需要刷新 Store 快照）
     pub fn bump_store_rev(&self) {
+        self.store_rev.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// 记录结构变更版本号（跨夜清理 / 重置日期 / 阈值变更时触发全量快照同步）
+    pub fn bump_structure_rev(&self) {
+        self.structure_rev.fetch_add(1, Ordering::Relaxed);
         self.store_rev.fetch_add(1, Ordering::Relaxed);
     }
 
     /// 读取当前统计变更版本号
     pub fn store_rev(&self) -> u64 {
         self.store_rev.load(Ordering::Relaxed)
+    }
+
+    pub fn structure_rev(&self) -> u64 {
+        self.structure_rev.load(Ordering::Relaxed)
     }
 
     /// 主窗口取得 egui::Context 后注册唤醒回调。

@@ -9,6 +9,7 @@ use crate::keys::{
 };
 use crate::lang::{strings, Lang, Strings};
 use crate::stats::{BucketStats, DayEntry, HourPoint, MouseStats, Shared, Store};
+#[cfg(any(test, feature = "softshot"))]
 use crate::tray::Tray;
 use crate::trend::{self, Granularity};
 use chrono::{Datelike, NaiveDate, Timelike};
@@ -393,7 +394,14 @@ pub struct App {
     /// 托盘 → GUI 的 UI 请求标志（控制线程写入，渲染循环读取）
     flags: Arc<crate::controller::UiFlags>,
     exiting: bool,
+    /// 本次退出是否「整个程序一起退」（点设置里的「退出」或 close_to_tray=false），
+    /// 还是「只关掉 `--ui` 界面进程、守护进程继续留在托盘」。
+    quit_app: bool,
+    /// 是否由守护进程下发 `Quit` 通知触发（无需再反向发 `ExitDaemon`）
+    daemon_quitting: bool,
     last_save: Instant,
+    /// `--ui` 模式下上次同步实时 APM 徽标的时刻（防高频 RPC）
+    last_apm_poll: Instant,
     /// HUD 设置改动的落盘防抖：拖动滑杆期间每帧都 dirty，但只在停下 500ms 后真正写盘。
     /// Some(deadline) 表示有一笔待落盘的 HUD 配置；帧循环到点或退出/关窗时 flush。
     hud_persist_deadline: Option<Instant>,
@@ -415,6 +423,8 @@ pub struct App {
     hour_sel: Option<u8>,
     /// 上一次刷新快照时看到的 Store 版本号（未变化时不重克隆整库）
     last_snap_rev: u64,
+    /// 上一次刷新快照时的结构版本号（跨夜清理/重置/改阈值时拉全量快照）
+    snap_struct_rev: u64,
     /// 上一次刷新快照的时间（带小时明细后 store 更大，按需节流克隆）
     last_snapshot: Instant,
     /// 缓存供 HUD 独立视口共享的只读配置与解析后 KPS 键表（配置未变时不重复克隆与解析）
@@ -526,6 +536,7 @@ const SUB_ROW_INDENT: f32 = 10.0;
 const HOURS: usize = crate::stats::HOURS_PER_DAY;
 
 impl App {
+    #[cfg(any(test, feature = "softshot"))]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         egui_ctx: &egui::Context,
@@ -548,7 +559,6 @@ impl App {
                 crate::stats::WakeTarget::KpsHud => wake_ctx.request_repaint_of(kps_vp_id),
             }));
         }
-        let (has_cjk, lang) = Self::install_theme(egui_ctx, &cfg);
         let (flags, tray_available, tray_tx) = Self::start_tray_controller(
             egui_ctx,
             &shared,
@@ -559,10 +569,71 @@ impl App {
             tray,
             autostart_state,
         );
+        Self::new_inner(
+            egui_ctx,
+            shared,
+            cfg_shared,
+            cfg_path,
+            cfg,
+            first_run,
+            flags,
+            tray_available,
+            tray_tx,
+            false,
+        )
+    }
+
+    /// `--ui` 独立界面进程入口：托盘与输入留在后台守护进程，前端仅通过 `Shared::ipc` 通信。
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_worker(
+        egui_ctx: &egui::Context,
+        shared: Arc<Shared>,
+        cfg_shared: Arc<parking_lot::Mutex<Config>>,
+        cfg_path: PathBuf,
+        _stats_path: PathBuf,
+        _show_request_path: PathBuf,
+        first_run: bool,
+        flags: Arc<crate::controller::UiFlags>,
+        tray_available: bool,
+        open_target: crate::ipc::OpenTarget,
+    ) -> Self {
+        let cfg = cfg_shared.lock().clone();
+        let hud_only = open_target == crate::ipc::OpenTarget::Hud;
+        Self::new_inner(
+            egui_ctx,
+            shared,
+            cfg_shared,
+            cfg_path,
+            cfg,
+            first_run,
+            flags,
+            tray_available,
+            None,
+            hud_only,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_inner(
+        egui_ctx: &egui::Context,
+        shared: Arc<Shared>,
+        cfg_shared: Arc<parking_lot::Mutex<Config>>,
+        cfg_path: PathBuf,
+        cfg: Config,
+        first_run: bool,
+        flags: Arc<crate::controller::UiFlags>,
+        tray_available: bool,
+        tray_tx: Option<std::sync::mpsc::Sender<crate::tray::TrayCmd>>,
+        hud_only: bool,
+    ) -> Self {
+        let (has_cjk, lang) = Self::install_theme(egui_ctx, &cfg);
         let hud_kps_events_dbg = Self::spawn_debug_schedulers(egui_ctx, &shared, &flags, cfg.keep_on_top);
-        let (start_page, more_open, start_minimized, help_open) = Self::startup_panels();
+        let (start_page, more_open_env, start_minimized_env, help_open) = Self::startup_panels();
+        let more_open = more_open_env || flags.want_settings.swap(false, Ordering::Relaxed);
+        let start_minimized = (start_minimized_env || hud_only) && !more_open;
         let snap = (*shared.store.lock()).clone();
         let last_snap_rev = shared.store_rev();
+        let snap_struct_rev = shared.structure_rev();
         let snap_today = shared.today.lock().clone();
         let cached_hud_cfg = Arc::new(cfg.clone());
         let cached_kps_layout = Arc::new(cfg.kps_key_layout());
@@ -585,7 +656,10 @@ impl App {
             cfg_shared,
             flags,
             exiting: false,
+            quit_app: false,
+            daemon_quitting: false,
             last_save: Instant::now(),
+            last_apm_poll: Instant::now() - Duration::from_secs(1),
             hud_persist_deadline: None,
             snap,
             snap_today,
@@ -601,6 +675,7 @@ impl App {
             granularity: Self::initial_granularity(),
             hour_sel: Self::env_usize("KMCOUNTER_HOUR").filter(|h| *h < 24).map(|h| h as u8),
             last_snap_rev,
+            snap_struct_rev,
             last_snapshot: Instant::now(),
             cached_hud_cfg,
             cached_kps_layout,
@@ -645,7 +720,7 @@ impl App {
             last_seen_h: 0.0,
             last_seen_w: 0.0,
             user_sized: false,
-            was_parked: false,
+            was_parked: hud_only,
             park_release_until: None,
             screenshot_prefix: std::env::var("KMCOUNTER_SCREENSHOT").ok().filter(|s| !s.is_empty()),
             frame_count: 0,
@@ -707,9 +782,13 @@ impl App {
 
     /// 装字体、定界面语言、设浅色视觉与紧凑间距；返回（是否有中文字体, 解析后的语言）。
     fn install_theme(egui_ctx: &egui::Context, cfg: &Config) -> (bool, Lang) {
-        // 字体
+        // 显式指定英文时跳过读取 ~19MB 的 CJK 字体文件，显著降低 UI 进程内存。
         let mut defs = egui::FontDefinitions::default();
-        let has_cjk = crate::fonts::install_cjk(&mut defs, &cfg.font_path);
+        let has_cjk = if cfg.language == "en" {
+            false
+        } else {
+            crate::fonts::install_cjk(&mut defs, &cfg.font_path)
+        };
         egui_ctx.set_fonts(defs);
 
         let lang = Lang::resolve(&cfg.language).downgrade_if_no_cjk(has_cjk);
@@ -722,6 +801,7 @@ impl App {
 
     /// 托盘命令交给独立控制线程处理（最小化时渲染帧会停止，不能在渲染循环里读命令）。
     /// 返回（UI 标志位, 是否有托盘, 留给自己的那份托盘发送端——切语言时要推新菜单）。
+    #[cfg(any(test, feature = "softshot"))]
     #[allow(clippy::too_many_arguments)]
     fn start_tray_controller(
         egui_ctx: &egui::Context,
@@ -887,8 +967,28 @@ impl App {
     }
 
     fn refresh_snapshot(&mut self) {
+        if let Some(rpc) = self.shared.rpc().cloned() {
+            if let Some((rev, srev, today, full, delta)) =
+                rpc.poll_snapshot(0, 0, &self.snap_today)
+            {
+                if let Some(store) = full {
+                    self.snap = store;
+                } else if let Some((d, day, total)) = delta {
+                    self.snap.days.insert(d, day);
+                    self.snap.total = total;
+                }
+                self.last_snap_rev = rev;
+                self.snap_struct_rev = srev;
+                self.snap_today = today;
+                *self.shared.today.lock() = self.snap_today.clone();
+                self.rebuild_view_days();
+                self.title_dirty = true;
+            }
+            return;
+        }
         self.snap = (*self.shared.store.lock()).clone();
         self.last_snap_rev = self.shared.store_rev();
+        self.snap_struct_rev = self.shared.structure_rev();
         self.snap_today = self.shared.today.lock().clone();
         self.rebuild_view_days();
         self.title_dirty = true;
@@ -896,6 +996,11 @@ impl App {
 
     fn save_all(&mut self) {
         self.flush_hud_persist(); // 有未落盘的 HUD 配置改动先补齐（防抖未到期也强制写）
+        if let Some(rpc) = self.shared.rpc() {
+            rpc.save_now();
+            self.last_save = Instant::now();
+            return;
+        }
         // 先清 dirty 再取快照：清标记与取快照之间到达的输入会包含在快照里，
         // 快照之后到达的输入会重新置 dirty（等下一轮保存），不会像“先快照后清标记”那样被漏掉
         self.shared.dirty.store(false, Ordering::Relaxed);
@@ -1015,10 +1120,14 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.save_all();
-        // 卸载 HUD 监听脚本（KDE/Wayland），避免 KWin 里留下僵尸脚本
-        #[cfg(target_os = "linux")]
-        crate::kwin::stop_hud_listener();
+        if self.shared.rpc().is_none() {
+            self.save_all();
+            // 卸载 HUD 监听脚本（KDE/Wayland），避免 KWin 里留下僵尸脚本
+            #[cfg(target_os = "linux")]
+            crate::kwin::stop_hud_listener();
+        } else if !self.daemon_quitting {
+            self.flush_hud_persist();
+        }
     }
 }
 
@@ -1037,12 +1146,30 @@ impl App {
             return;
         }
         // 让输入线程感知 KPS 悬浮窗是否开着：关着时（且主窗口收起）直接跳过所有输入唤醒
-        self.shared
-            .hud_kps_active
-            .store(self.hud_kps_show, Ordering::Relaxed);
+        let prev_kps_active = self.shared.hud_kps_active.swap(self.hud_kps_show, Ordering::Relaxed);
+        if prev_kps_active != self.hud_kps_show {
+            if let Some(rpc) = self.shared.rpc() {
+                rpc.set_hud_kps_active(self.hud_kps_show);
+            }
+        }
         self.poll_hud_flags(ctx, s);
 
         let parked_now = window::is_parked(&self.shared);
+        // `--ui` 独立界面进程模式下：当主窗口已收起且所有悬浮窗与设置窗均关闭时，直接退出子进程，
+        // 彻底释放 OpenGL/EGL/Mesa/字体栈内存，仅留 ~8MB 纯后台守护进程在托盘运行。
+        if self.shared.rpc().is_some()
+            && !self.exiting
+            && parked_now
+            && !self.hud_apm_show
+            && !self.hud_kps_show
+            && !self.apm_cfg_open
+            && !self.kps_cfg_open
+        {
+            self.flush_hud_persist();
+            self.exiting = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
         let unparked_now = self.was_parked && !parked_now;
         self.refresh_snapshot_if_needed(parked_now, unparked_now);
 

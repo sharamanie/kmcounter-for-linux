@@ -4,13 +4,15 @@
 mod autostart;
 mod chart;
 mod config;
-mod export;
 mod controller;
+mod daemon;
+mod export;
 mod fonts;
 mod fsutil;
 mod gui;
 mod import;
 mod input;
+mod ipc;
 mod keys;
 mod kwin;
 mod lang;
@@ -37,6 +39,9 @@ fn main() {
     let mut config_path: Option<PathBuf> = None;
     let mut export_path: Option<Option<PathBuf>> = None;
     let mut import_path: Option<PathBuf> = None;
+    let mut ui_worker = false;
+    let mut start_minimized = false;
+    let mut open_target = ipc::OpenTarget::Main;
     let mut rest: Vec<String> = Vec::new();
     let mut args = std::env::args().skip(1).peekable();
     while let Some(a) = args.next() {
@@ -56,6 +61,16 @@ fn main() {
             "--import" => {
                 // 导入原版 KMCounter.ini
                 import_path = Some(take_value(&mut args, "--import"));
+            }
+            "--ui" => {
+                ui_worker = true;
+            }
+            "--minimized" => {
+                start_minimized = true;
+            }
+            "--open" => {
+                let v = take_value(&mut args, "--open");
+                open_target = ipc::OpenTarget::from_arg(&v.to_string_lossy());
             }
             _ => rest.push(a),
         }
@@ -105,7 +120,12 @@ fn main() {
         return;
     }
 
-    run_app(cfg_path, stats_path);
+    if ui_worker {
+        run_ui_worker(cfg_path, stats_path, open_target);
+        return;
+    }
+
+    run_app(cfg_path, stats_path, start_minimized);
 }
 
 /// 取一个选项值：缺参或下一个参数又是选项时报错退出（而不是静默忽略、直接启动 GUI）
@@ -167,6 +187,7 @@ fn print_help() {
 
 用法:
   kmcounter               常驻运行（托盘 + 统计窗口）
+  kmcounter --minimized   静默后台运行（仅托盘/悬浮窗，关闭主窗口后释放 GUI 内存）
   kmcounter --stats       在终端查看今日/总计统计
   kmcounter --export [路径]  导出每日数据 CSV（同目录另存 *_hourly.csv 分时明细）
                              默认 ./kmcounter_export_日期.csv
@@ -395,8 +416,8 @@ fn cmd_stats(stats_path: &Path, cfg_path: &Path) {
     }
 }
 
-fn run_app(cfg_path: PathBuf, stats_path: PathBuf) {
-    // Windows 双击/开机启动会给控制台程序分配一个黑窗口：GUI 模式下摘掉它
+fn run_app(cfg_path: PathBuf, stats_path: PathBuf, start_minimized: bool) {
+    // Windows 双击/开机启动会给控制台程序分配一个黑窗口：守护/GUI 模式下摘掉它
     //（--stats 等命令行模式在这之前就已返回，输出不受影响）
     #[cfg(windows)]
     detach_console();
@@ -418,203 +439,193 @@ fn run_app(cfg_path: PathBuf, stats_path: PathBuf) {
         std::process::exit(0);
     }
 
-    let (cfg, first_run) = Config::load(&cfg_path);
-    let (mut store, loaded_existing) = Store::load_with_status(&stats_path);
+    daemon::run(cfg_path, stats_path, show_request, start_minimized);
+}
 
-    // 正常存档且没有清理出变化时，跳过启动时那次 700KB+ 全量写 + fsync。
-    // 首次运行 / 损坏恢复仍立即写回，保留原有的存档建立与损坏留档语义。
-    let purged = store.purge(cfg.history_days_clamped());
-    if purged > 0 {
-        log::info!("已清理 {purged} 天过期历史数据");
-    }
-    if purged > 0 || !loaded_existing {
-        if let Err(e) = store.save(&stats_path) {
-            log::error!("统计数据保存失败: {e}");
+/// `--ui` 按需界面子进程：仅在需要展示主窗口 / 设置 / 悬浮窗时由守护进程拉起，
+/// 关闭全部窗口后彻底退出释放 OpenGL/EGL/Mesa/字体栈内存。
+fn run_ui_worker(cfg_path: PathBuf, stats_path: PathBuf, open_target: ipc::OpenTarget) {
+    #[cfg(windows)]
+    detach_console();
+
+    let Ok(ipc_addr) = std::env::var("KMCOUNTER_IPC") else {
+        log::error!("--ui 模式缺少 KMCOUNTER_IPC 环境变量");
+        std::process::exit(2);
+    };
+    let auth = std::env::var("KMCOUNTER_IPC_AUTH").unwrap_or_default();
+    let first_run = std::env::var("KMCOUNTER_FIRST_RUN").map(|v| v == "1").unwrap_or(false);
+
+    let (rpc, hello) = match ipc::UiRpc::connect(&ipc_addr, &auth) {
+        Ok(pair) => pair,
+        Err(e) => {
+            log::error!("连接守护进程 IPC 失败: {e}");
+            std::process::exit(1);
         }
-    }
+    };
+    let notify_reader = match ipc::connect_notify(&ipc_addr, &auth) {
+        Ok(r) => r,
+        Err(e) => {
+            log::error!("连接守护进程推送通道失败: {e}");
+            std::process::exit(1);
+        }
+    };
 
-    // 屏幕物理尺寸（用于鼠标移动距离换算）
-    let (mm_w, mm_h) = resolve_screen_mm(&cfg);
-    let px_w = resolve_screen_px_w(&cfg);
-    // 分时校验阈值：公里换算成像素要用与界面相同的比例
-    let px_per_meter = if mm_w > 0 { 1000.0 * px_w as f64 / mm_w as f64 } else { 0.0 };
-    store.limits = stats::HourLimits::from_config(&cfg, px_per_meter);
-    log::info!(
-        "分时校验：鼠标移动超过 {} 公里/小时 即作废该小时；鼠标点击 {} 次/小时；键盘 {} 次/小时（0 = 关闭）",
-        if cfg.limit_move_km > 0.0 { format!("{}", cfg.limit_move_km) } else { "∞".into() },
-        if cfg.limit_clicks > 0 { cfg.limit_clicks.to_string() } else { "∞".into() },
-        if cfg.limit_keystrokes > 0 { cfg.limit_keystrokes.to_string() } else { "∞".into() },
-    );
-    if cfg.limit_move_km > 0.0 && px_per_meter <= 0.0 {
-        log::warn!("未知显示器物理尺寸，鼠标移动阈值（{} 公里/小时）暂时无法换算，已忽略", cfg.limit_move_km);
-    }
-    let shared = Shared::new(store, mm_w, mm_h);
-    shared.screen_px_w.store(px_w, Ordering::Relaxed);
+    let ipc::UiResp::Hello {
+        store,
+        store_rev,
+        structure_rev,
+        today,
+        cfg,
+        first_run: hello_first_run,
+        autostart: _,
+        tray_available,
+        input_ok,
+        input_msg,
+        screen_px_w,
+        screen_w_mm,
+        screen_h_mm,
+    } = hello
+    else {
+        log::error!("无效 Hello 响应");
+        std::process::exit(1);
+    };
+
+    let rpc = Arc::new(rpc);
+    let shared = Shared::new(store, screen_w_mm, screen_h_mm);
+    shared.store_rev.store(store_rev, Ordering::Relaxed);
+    shared.structure_rev.store(structure_rev, Ordering::Relaxed);
+    *shared.today.lock() = today;
+    shared.screen_px_w.store(screen_px_w, Ordering::Relaxed);
     shared.apm_window_secs.store(cfg.apm_window_secs, Ordering::Relaxed);
     shared.kps_window_ms.store(cfg.kps_window_ms, Ordering::Relaxed);
-    // KPS 速率只统计监控键：把配置里的监控键列表装进跟踪器；计算方式也一并带上
-    {
-        let mut kps = shared.kps.lock();
-        kps.set_monitored(&cfg.kps_key_layout().names());
-        kps.set_method(crate::stats::KpsMethod::from_config(&cfg.kps_method));
+    shared.hud_kps_active.store(cfg.hud_kps_show, Ordering::Relaxed);
+    shared.set_input_status(input_ok, input_msg);
+    shared.set_rpc(rpc.clone());
+    if open_target == ipc::OpenTarget::Hud {
+        shared.ui_hidden.store(true, Ordering::Relaxed);
     }
 
-    // 输入捕获
-    input::start(shared.clone());
-
-    // 托盘（失败则窗口关闭即退出）
-    let tray_lang = Lang::resolve(&cfg.language);
-    // 初始 HUD 状态：托盘菜单的 ✔ 从一开始就与配置一致（之后由 GUI 在切换时回推）
-    let tray = tray::start(tray_lang, cfg.hud_apm_show, cfg.hud_kps_show);
-    let autostart_state = Arc::new(std::sync::atomic::AtomicBool::new(autostart::is_enabled()));
-
-    // KDE：按配置维护“跳过任务栏/Alt-Tab”的 KWin 窗口规则与 HUD 位置记忆（仅 Linux）
-    #[cfg(target_os = "linux")]
-    {
-        let skip = cfg.skip_taskbar;
-        let hud_on_top = cfg.hud_always_on_top;
-        // HUD 位置记忆 + 限制在屏幕内（KDE/Wayland）：DBus 上报服务 + KWin 监听脚本
-        let (ac, kc, ap, kp) = (
-            cfg.apm_keep_in_screen,
-            cfg.kps_keep_in_screen,
-            cfg.apm_hud_pos,
-            cfg.kps_hud_pos,
-        );
-        // 关键：在 eframe::run_native 创建窗口**之前**同步写入 KWin 窗口规则并加载监听脚本，
-        // 确保窗口首次 map 时 KWin 规则（positionrule=3 初始位置恢复 + aboverule=2 置顶 + 跳过任务栏）
-        // 与监听脚本的 windowAdded 钩子已经就绪，避免启动竞态导致位置记忆漏套。
-        kwin::set_skip_taskbar(skip, hud_on_top);
-        kwin::start_hud_pos_service();
-        kwin::sync_hud_listener(ac, kc, ap, kp);
-        kwin::sync_hud_rules(ap, kp);
-        std::thread::Builder::new()
-            .name("kmcounter-kwin".into())
-            .spawn(move || {
-                // 规则与窗口 map 的兜底补刀：窗口起来后把「跳过任务栏 + HUD 置顶」直接钉上去，
-                // 幂等多试几次以覆盖 EGL 初始化耗时不同的启动。
-                for _ in 0..3 {
-                    std::thread::sleep(std::time::Duration::from_secs(2));
-                    kwin::enforce_skip_taskbar(skip, hud_on_top);
-                }
-            })
-            .ok();
-    }
-
-    // 共享配置（托盘控制线程与 GUI 线程共同持有）
     let cfg_shared = Arc::new(parking_lot::Mutex::new(cfg.clone()));
-
-    // 后台定时保存：不依赖渲染帧（窗口最小化时帧会停止）
-    {
-        let shared = shared.clone();
-        let cfg_shared = cfg_shared.clone();
-        let stats_path = stats_path.clone();
-        let cfg_path = cfg_path.clone();
-        std::thread::Builder::new()
-            .name("kmcounter-saver".into())
-            .spawn(move || loop {
-                std::thread::sleep(std::time::Duration::from_secs(30));
-                // 先清 dirty 再取快照：清标记与取快照之间到达的输入会包含在快照里，
-                // 快照之后到达的输入会重新置 dirty，等下一轮（不会像“先快照后清标记”那样丢）
-                if shared.dirty.swap(false, Ordering::Relaxed) {
-                    let store = (*shared.store.lock()).clone();
-                    match store.save(&stats_path) {
-                        Ok(_) => log::debug!("后台定时保存完成"),
-                        Err(e) => {
-                            log::error!("后台保存失败: {e}");
-                            shared.dirty.store(true, Ordering::Relaxed); // 下一轮重试
-                        }
-                    }
-                    let _ = cfg_shared.lock().save(&cfg_path);
-                }
-            })
-            .ok();
+    let flags = Arc::new(controller::UiFlags::default());
+    if open_target == ipc::OpenTarget::Settings {
+        flags.want_settings.store(true, Ordering::Relaxed);
+        flags.show_today.store(true, Ordering::Relaxed);
     }
 
-    // 关机/重启/休眠：保存并（关机时）主动退出，避免挡住桌面关机流程
-    session::spawn_guard(shared.clone(), cfg_shared.clone(), stats_path.clone(), cfg_path.clone());
-
-    // Ctrl+C / SIGTERM 时保存
-    {
-        let shared = shared.clone();
-        let stats_path = stats_path.clone();
-        std::thread::spawn(move || {
-            if ctrlc::set_handler(move || {
-                log::info!("收到退出信号，保存数据…");
-                let store = (*shared.store.lock()).clone();
-                let _ = store.save(&stats_path);
-                force_exit();
-            })
-            .is_err()
-            {
-                log::warn!("无法注册 Ctrl+C 处理器");
-            }
-        });
-    }
-
-    // GUI
-    // 调试/截图模式（KMCOUNTER_START_PANELS=stats|settings|both）：预展开面板并置顶显示
     let debug_panels = std::env::var("KMCOUNTER_START_PANELS").map(|v| !v.is_empty()).unwrap_or(false);
-    let (initial_w, initial_h, keep_on_top) = {
-        let cfg = cfg_shared.lock();
-        (
-            crate::gui::default_width_for_layout(&cfg.layout.keyboard_layout, &cfg.layout),
-            500.0,
-            cfg.keep_on_top,
-        )
+    let hud_only = open_target == ipc::OpenTarget::Hud && !debug_panels;
+    let initial_w = if hud_only {
+        crate::gui::window::PARK_SIZE
+    } else {
+        crate::gui::default_width_for_layout(&cfg.layout.keyboard_layout, &cfg.layout)
+    };
+    let initial_h = if hud_only {
+        crate::gui::window::PARK_SIZE
+    } else {
+        500.0
     };
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_inner_size([initial_w, initial_h])
-        .with_min_inner_size([crate::gui::MAIN_MIN_W, crate::gui::MAIN_MIN_H]);
-    if keep_on_top || debug_panels {
+        .with_min_inner_size(if hud_only {
+            [crate::gui::window::PARK_SIZE, crate::gui::window::PARK_SIZE]
+        } else {
+            [crate::gui::MAIN_MIN_W, crate::gui::MAIN_MIN_H]
+        });
+    if hud_only && !crate::gui::window::is_wayland() {
+        viewport = viewport.with_visible(false);
+    }
+    if (cfg.keep_on_top && !hud_only) || debug_panels {
         viewport = viewport.with_always_on_top();
     }
     let options = eframe::NativeOptions { viewport, ..Default::default() };
-    // 调试：KMCOUNTER_AUTO_EXIT_SECS=N → N 秒后模拟托盘“退出”命令（验证退出路径）
-    if let Ok(secs) = std::env::var("KMCOUNTER_AUTO_EXIT_SECS").map(|v| v.parse::<u64>()) {
-        if let (Ok(secs), Some(tx)) = (secs, tray.as_ref().map(|t| t.cmd_tx.clone())) {
-            log::info!("调试：{secs} 秒后自动发送退出命令");
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_secs(secs));
-                let _ = tx.send(tray::TrayCmd::Exit);
-            });
-        }
-    }
 
-    let shared_for_gui = shared.clone();
-    let cfg_shared_for_gui = cfg_shared.clone();
-    let cfg_path_clone = cfg_path.clone();
-    let stats_path_clone = stats_path.clone();
-    let autostart_for_gui = autostart_state.clone();
-    let show_request_for_gui = show_request.clone();
+    let show_request = cfg_path.with_file_name("show.request");
+    let first_run = first_run || hello_first_run;
+
     let result = eframe::run_native(
         APP,
         options,
         Box::new(move |cc| {
-            Ok(Box::new(gui::App::new(
+            let notify_ctx = cc.egui_ctx.clone();
+            let notify_flags = flags.clone();
+            let notify_cfg = cfg_shared.clone();
+            let kps_vp_id = eframe::egui::ViewportId::from_hash_of("kmc_kps_hud");
+            std::thread::Builder::new()
+                .name("kmcounter-ui-notify".into())
+                .spawn(move || {
+                    let mut reader = notify_reader;
+                    loop {
+                        match ipc::read_msg::<ipc::DaemonPush, _>(&mut reader) {
+                            Ok(push) => match push {
+                                ipc::DaemonPush::WakeKps => {
+                                    notify_ctx.request_repaint_of(kps_vp_id);
+                                }
+                                ipc::DaemonPush::WakeRoot => {
+                                    notify_ctx.request_repaint();
+                                }
+                                ipc::DaemonPush::ShowMain => {
+                                    notify_flags.show_today.store(true, Ordering::Relaxed);
+                                    notify_flags.show_main.store(true, Ordering::Relaxed);
+                                    notify_ctx.request_repaint();
+                                }
+                                ipc::DaemonPush::ShowSettings => {
+                                    notify_flags.want_settings.store(true, Ordering::Relaxed);
+                                    notify_flags.show_today.store(true, Ordering::Relaxed);
+                                    notify_flags.show_main.store(true, Ordering::Relaxed);
+                                    notify_ctx.request_repaint();
+                                }
+                                ipc::DaemonPush::ToggleApmHud => {
+                                    notify_flags.toggle_apm_hud.store(true, Ordering::Relaxed);
+                                    notify_ctx.request_repaint();
+                                }
+                                ipc::DaemonPush::ToggleKpsHud => {
+                                    notify_flags.toggle_kps_hud.store(true, Ordering::Relaxed);
+                                    notify_ctx.request_repaint();
+                                }
+                                ipc::DaemonPush::ConfigSync(c) => {
+                                    *notify_cfg.lock() = *c.clone();
+                                    *notify_flags.cfg_sync.lock() = Some(*c);
+                                    notify_ctx.request_repaint();
+                                }
+                                ipc::DaemonPush::AutostartState(b) => {
+                                    notify_cfg.lock().autostart = b;
+                                    notify_ctx.request_repaint();
+                                }
+                                ipc::DaemonPush::Quit => {
+                                    notify_flags.quit_from_daemon.store(true, Ordering::Relaxed);
+                                    notify_ctx.request_repaint();
+                                    break;
+                                }
+                            },
+                            Err(_) => {
+                                // 守护进程已退出或断开：界面子进程随之安全退出，不留孤儿窗口
+                                notify_flags.quit_from_daemon.store(true, Ordering::Relaxed);
+                                notify_ctx.request_repaint();
+                                break;
+                            }
+                        }
+                    }
+                })
+                .ok();
+
+            Ok(Box::new(gui::App::new_worker(
                 &cc.egui_ctx,
-                shared_for_gui,
-                cfg_shared_for_gui,
-                cfg_path_clone,
-                stats_path_clone,
-                show_request_for_gui,
+                shared,
+                cfg_shared,
+                cfg_path,
+                stats_path,
+                show_request,
                 first_run,
-                tray,
-                autostart_for_gui,
+                flags,
+                tray_available,
+                open_target,
             )))
         }),
     );
     if let Err(e) = result {
-        log::error!("GUI 运行失败: {e}");
-        // 至少把数据保住
-        let store = (*shared.store.lock()).clone();
-        let _ = store.save(&stats_path);
+        log::error!("GUI 进程运行失败: {e}");
         std::process::exit(1);
     }
-
-    // 正常退出后再保存一次（幂等）
-    let store = (*shared.store.lock()).clone();
-    let _ = store.save(&stats_path);
-    let _ = cfg_shared.lock().save(&cfg_path);
 }
 
 /// Windows：双击/开机启动时隐藏并释放控制台黑窗口；

@@ -37,12 +37,17 @@ impl App {
     /// 这里把状态同步过来，好让自适应逻辑别把窗口又撑回桌面（见 update_park_state）。
     fn sync_main_hidden(&mut self, ctx: &egui::Context) {
         #[cfg(target_os = "linux")]
-        if crate::kwin::take_main_hidden() {
-            self.shared.ui_hidden.store(true, Ordering::Relaxed);
-            log::info!("主窗口被最小化：转为「停放」收起（保持 mapped，HUD 继续更新）");
-            let _ = ctx;
+        {
+            let hidden = if self.shared.rpc().is_some() {
+                self.shared.remote_main_hidden.swap(false, Ordering::Relaxed)
+            } else {
+                crate::kwin::take_main_hidden()
+            };
+            if hidden {
+                self.shared.ui_hidden.store(true, Ordering::Relaxed);
+                log::info!("主窗口被最小化：转为「停放」收起（保持 mapped，HUD 继续更新）");
+            }
         }
-        #[cfg(not(target_os = "linux"))]
         let _ = ctx;
     }
 
@@ -64,6 +69,15 @@ impl App {
 
     /// 托盘发来的请求：控制线程只置标志，UI 状态在渲染线程改。
     fn apply_tray_requests(&mut self) {
+        if let Some(c) = self.flags.cfg_sync.lock().take() {
+            self.cfg = c;
+            copy_hud_fields(&self.cfg, &mut self.edit);
+        }
+        if self.flags.quit_from_daemon.swap(false, Ordering::Relaxed) {
+            self.quit_app = true;
+            self.daemon_quitting = true;
+            self.exiting = true;
+        }
         // ---- 托盘请求：打开设置 ----
         if self.flags.want_settings.swap(false, Ordering::Relaxed) {
             self.edit = self.cfg.clone();
@@ -79,11 +93,14 @@ impl App {
 
     /// 定时任务：跨夜滚动 / 清理 / 保存。
     fn run_periodic_tasks(&mut self) {
+        if self.shared.rpc().is_some() {
+            return; // `--ui` 独立界面进程模式下，跨夜滚动与磁盘保存全由守护进程负责
+        }
         // ---- 定时任务：跨夜滚动 / 清理 / 保存 ----
         if self.shared.rollover_if_needed() {
             let days = self.cfg.history_days_clamped();
             self.shared.store.lock().purge(days);
-            self.shared.bump_store_rev();
+            self.shared.bump_structure_rev();
             self.snap_today = self.shared.today.lock().clone();
             self.title_dirty = true;
         }
@@ -96,6 +113,35 @@ impl App {
     /// - 窗口停放收在托盘期间绝不克隆整份多日 Store，仅保持 `snap_today` 同步供 HUD 使用；
     /// - 刚解除停放或可见且版本号确实变化时才克隆（仍保持 400ms 节流）。
     pub(crate) fn refresh_snapshot_if_needed(&mut self, parked: bool, unparked_now: bool) {
+        if let Some(rpc) = self.shared.rpc().cloned() {
+            if parked {
+                return;
+            }
+            if unparked_now || self.last_snapshot.elapsed() > Duration::from_millis(400) {
+                if let Some((rev, srev, today, full, delta)) =
+                    rpc.poll_snapshot(self.last_snap_rev, self.snap_struct_rev, &self.snap_today)
+                {
+                    if let Some(store) = full {
+                        self.snap = store;
+                    } else if let Some((d, day, total)) = delta {
+                        self.snap.days.insert(d, day);
+                        self.snap.total = total;
+                    }
+                    if self.snap_today != today {
+                        self.snap_today = today;
+                        *self.shared.today.lock() = self.snap_today.clone();
+                        self.title_dirty = true;
+                    }
+                    if self.last_snap_rev != rev || self.snap_struct_rev != srev {
+                        self.last_snap_rev = rev;
+                        self.snap_struct_rev = srev;
+                        self.rebuild_view_days();
+                    }
+                }
+                self.last_snapshot = Instant::now();
+            }
+            return;
+        }
         let shared_today = self.shared.today.lock().clone();
         let today_changed = self.snap_today != shared_today;
         if today_changed {
@@ -152,20 +198,46 @@ impl App {
     /// 返回 true = 这次是真的要退出，调用方必须立刻 return。
     pub(crate) fn handle_close_request(&mut self, ctx: &egui::Context) -> bool {
         // ---- 窗口关闭：按配置收起窗口（继续后台统计）或直接退出 ----
+        if self.flags.show_main.swap(false, Ordering::Relaxed) {
+            show_window_now(&self.shared, ctx, self.cfg.keep_on_top);
+        }
         let close_requested = ctx.input(|i| i.viewport().close_requested());
         if close_requested && !self.exiting && self.tray_available && self.cfg.close_to_tray {
             if crate::session::session_ending_fresh() {
                 // 注销/关机流程里的关闭请求：直接退出，别收起窗口把它卡住
                 log::info!("会话正在结束，本次关闭按退出处理");
+                self.quit_app = true;
+                self.exiting = true;
+            } else if self.shared.rpc().is_some()
+                && !self.hud_apm_show
+                && !self.hud_kps_show
+                && !self.apm_cfg_open
+                && !self.kps_cfg_open
+            {
+                // `--ui` 独立界面进程模式下，未开任何 HUD 时直接关掉界面进程释放全部显卡/字体内存，
+                // 守护进程继续留在托盘。
+                log::info!("主窗口已关闭到托盘：退出 UI 进程释放显存与字体内存");
                 self.exiting = true;
             } else {
                 hide_window(&self.shared, ctx);
                 crate::session::mark_close_cancelled();
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             }
+        } else if close_requested && !self.exiting && (!self.tray_available || !self.cfg.close_to_tray) {
+            self.quit_app = true;
+            self.exiting = true;
         }
         if self.exiting {
-            self.save_all();
+            if self.quit_app && !self.daemon_quitting {
+                self.flush_hud_persist();
+                if let Some(rpc) = self.shared.rpc() {
+                    rpc.exit_daemon();
+                } else {
+                    self.save_all();
+                }
+            } else {
+                self.save_all();
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return true;
         }
@@ -564,8 +636,37 @@ impl App {
 
     /// 实时 APM 徽标（按 200 / 100 分档着色）
     fn draw_apm_badge(&mut self, ui: &mut egui::Ui, s: &'static Strings) {
-        let apm_w = self.shared.apm_window_secs.load(Ordering::Relaxed);
-        let (cur_apm, peak_apm) = self.shared.apm.lock().get(&self.snap_today, apm_w);
+        let (cur_apm, peak_apm) = if let Some(rpc) = self.shared.rpc().cloned() {
+            if self.last_apm_poll.elapsed() > Duration::from_millis(400) {
+                if let Some(crate::ipc::UiResp::Live {
+                    today,
+                    input_ok,
+                    input_msg,
+                    apm: Some(apm_vals),
+                    kwin_pos_reports,
+                    main_hidden_reported,
+                    ..
+                }) = rpc.poll_live(true, false, &[], false, false, "", 0.0, None)
+                {
+                    if self.snap_today != today {
+                        self.snap_today = today.clone();
+                    }
+                    *self.shared.today.lock() = today;
+                    self.shared.set_input_status(input_ok, input_msg);
+                    *self.shared.remote_kwin_reports.lock() = kwin_pos_reports;
+                    if main_hidden_reported {
+                        self.shared.remote_main_hidden.store(true, Ordering::Relaxed);
+                    }
+                    *self.shared.remote_apm_live.lock() = apm_vals;
+                }
+                self.last_apm_poll = Instant::now();
+            }
+            let (_, _, _, cur, peak) = *self.shared.remote_apm_live.lock();
+            (cur, peak)
+        } else {
+            let apm_w = self.shared.apm_window_secs.load(Ordering::Relaxed);
+            self.shared.apm.lock().get(&self.snap_today, apm_w)
+        };
         let apm_color = if cur_apm >= 200 {
             Color32::from_rgb(0xFF, 0x55, 0x55)
         } else if cur_apm >= 100 {

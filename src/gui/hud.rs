@@ -91,14 +91,24 @@ impl App {
         log::info!("APM 悬浮窗 → {}", if self.hud_apm_show { "开" } else { "关" });
         // 关掉之前先把当前实际位置落盘（理由同 toggle_kps_hud）
         if turning_off {
+            if let Some(rpc) = self.shared.rpc().cloned() {
+                if let Some(crate::ipc::UiResp::Live {
+                    kwin_pos_reports,
+                    main_hidden_reported,
+                    ..
+                }) = rpc.poll_live(false, false, &[], false, false, "", 0.0, None)
+                {
+                    *self.shared.remote_kwin_reports.lock() = kwin_pos_reports;
+                    if main_hidden_reported {
+                        self.shared.remote_main_hidden.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
             // 理由同 toggle_kps_hud：KDE/Wayland 下只有 KWin 上报可用，且必须确认是用户拖动过的位置
             let seen = self.hud_apm_seen.lock().pos;
-            #[cfg(target_os = "linux")]
-            let kwin_pos = crate::kwin::hud_pos_reports()[0]
-                .filter(|r| r.user_moved)
-                .map(|r| r.pos);
-            #[cfg(not(target_os = "linux"))]
-            let kwin_pos: Option<(f32, f32)> = None;
+            let kwin_pos = kde_hud_pos(0, &self.shared)
+                .filter(|(_, _, moved)| *moved)
+                .map(|(x, y, _)| (x, y));
             let pos = seen.or(kwin_pos);
             if let Some(pos) = pos {
                 log::info!("关闭 APM 前落盘位置: {:?}", pos);
@@ -110,7 +120,11 @@ impl App {
         self.cfg.hud_apm_show = self.hud_apm_show;
         let mut cfg = self.cfg_shared.lock();
         cfg.hud_apm_show = self.hud_apm_show;
-        let _ = cfg.save(&self.cfg_path);
+        if let Some(rpc) = self.shared.rpc() {
+            rpc.update_config(cfg.clone(), true, false, false, None, false, None, true);
+        } else {
+            let _ = cfg.save(&self.cfg_path);
+        }
         // 窗口关了：下次打开要重新恢复一次位置
         self.apm_pos = HudPosState::default();
         // 托盘菜单的 ✔ 跟着走（托盘点击 / 主面板按钮 / 设置保存三个入口都在这里汇合）
@@ -128,17 +142,27 @@ impl App {
         // 于是「拖完马上从托盘关掉」时，新位置根本没写进去，
         // 再打开就回到上一个记忆位置（用户反馈的就是这个）。
         if turning_off {
+            if let Some(rpc) = self.shared.rpc().cloned() {
+                if let Some(crate::ipc::UiResp::Live {
+                    kwin_pos_reports,
+                    main_hidden_reported,
+                    ..
+                }) = rpc.poll_live(false, false, &[], false, false, "", 0.0, None)
+                {
+                    *self.shared.remote_kwin_reports.lock() = kwin_pos_reports;
+                    if main_hidden_reported {
+                        self.shared.remote_main_hidden.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
             // 位置来源有两条，必须都试：
             // - winit 能读位置的平台（X11 / Windows）→ seen.pos；
             // - KDE/Wayland：winit **永远拿不到全局坐标**（seen 恒为 None），
             //   只能用 KWin 监听脚本上报且标记为 user_moved 的位置。
             let seen = self.hud_kps_seen.lock().pos;
-            #[cfg(target_os = "linux")]
-            let kwin_pos = crate::kwin::hud_pos_reports()[1]
-                .filter(|r| r.user_moved)
-                .map(|r| r.pos);
-            #[cfg(not(target_os = "linux"))]
-            let kwin_pos: Option<(f32, f32)> = None;
+            let kwin_pos = kde_hud_pos(1, &self.shared)
+                .filter(|(_, _, moved)| *moved)
+                .map(|(x, y, _)| (x, y));
             let pos = seen.or(kwin_pos);
             if let Some(pos) = pos {
                 log::info!("关闭 KPS 前落盘位置: {:?}", pos);
@@ -150,7 +174,11 @@ impl App {
         self.cfg.hud_kps_show = self.hud_kps_show;
         let mut cfg = self.cfg_shared.lock();
         cfg.hud_kps_show = self.hud_kps_show;
-        let _ = cfg.save(&self.cfg_path);
+        if let Some(rpc) = self.shared.rpc() {
+            rpc.update_config(cfg.clone(), true, false, false, None, false, None, true);
+        } else {
+            let _ = cfg.save(&self.cfg_path);
+        }
         // 窗口关了：下次打开要重新恢复一次位置
         log::info!("KPS 位置记忆现为 {:?}", self.cfg.kps_hud_pos);
         self.kps_pos = HudPosState::default();
@@ -339,7 +367,7 @@ fn render_kps_hud(ctx: &egui::Context, hs: &HudShared) {
     let keys_list: &[String] = &hs.kps_keys;
     let kps_w = hs.shared.kps_window_ms.load(Ordering::Relaxed);
     let m = kps_hud_metrics(cfg, layout);
-    let kd = kps_hud_data(hs, cfg, keys_list, kps_w);
+    let kd = kps_hud_data(hs, cfg, keys_list, kps_w, &m);
 
     // 尺寸变化时下发命令。**必须连 min/max 一起改**：with_resizable(false) 在 winit 里会把
     // min==max 锁成初始尺寸，只发 InnerSize 会被这个约束挡住（"每行键数"改了窗口不长、第二行看不见）。
@@ -440,35 +468,98 @@ pub(crate) struct KpsHudData {
     pub(crate) rain: Vec<Vec<(f64, f64)>>,
     /// 分组 KPS（配置里没写分组 / 没开显示时为空）
     pub(crate) groups: Vec<crate::stats::KpsGroupInfo>,
+    /// 本帧随实时查询一并拿到的 KPS 图柱高序列（`--ui` 模式避免额外一次 IPC）
+    pub(crate) graph_bars: Option<Vec<f32>>,
     pub(crate) color: Color32,
 }
 
 /// 取当前 KPS 数据并算好强调色（≥15 红 / ≥8 橙 / 其余绿）。
-fn kps_hud_data(hs: &HudShared, cfg: &Config, keys_list: &[String], kps_w: u32) -> KpsHudData {
-    let (cur_kps, peak_kps, avg_kps, method, key_infos, rain, groups) = {
-        let mut kps = hs.shared.kps.lock();
-        let (cur, peak) = kps.get(&hs.today, kps_w);
-        let infos = kps.query_keys(keys_list, kps_w);
-        let method = kps.method();
-        let avg = if cfg.kps_show_avg { kps.avg() } else { 0.0 };
-        // 键雨：只取窗口内的按压区间（纯读，不存粒子状态）
-        let rain = if cfg.kps_show_rain {
-            let span = std::time::Duration::from_secs_f32(super::rain::rain_lifespan_secs(cfg));
-            kps.rain_spans(keys_list, span, std::time::Instant::now())
-        } else {
-            Vec::new()
-        };
-        // 分组 KPS：配置里写了分组且开了显示才算
-        let groups = if cfg.kps_show_groups {
-            let defs = crate::stats::parse_kps_groups(&cfg.kps_groups);
-            kps.query_groups(&defs, kps_w)
-        } else {
-            Vec::new()
-        };
-        // KPS 图：过去 300 秒、每秒一格（网格对齐整秒，值从按键记录反推 —— 见 stats::history_series）。
-        // 数据每整秒才变一次，所以柱子是"一格一格往左跳"，同一节奏下高度稳定。
-        (cur, peak, avg, method, infos, rain, groups)
+fn kps_hud_data(
+    hs: &HudShared,
+    cfg: &Config,
+    keys_list: &[String],
+    kps_w: u32,
+    m: &KpsHudMetrics,
+) -> KpsHudData {
+    let graph_req = if m.graph_h > 0.0 {
+        let span_secs = cfg.kps_graph_secs.clamp(10, 300);
+        let content_w = (m.w - 2.0 * m.pad).max(1.0);
+        let bars = ((content_w / GRAPH_BAR_W).floor() as usize).max(1);
+        Some((span_secs, bars))
+    } else {
+        None
     };
+
+    let (cur_kps, peak_kps, avg_kps, method, key_infos, rain, groups, graph_bars) =
+        if let Some(rpc) = hs.shared.rpc() {
+            if let Some(crate::ipc::UiResp::Live {
+                today,
+                input_ok,
+                input_msg,
+                kps: Some(live),
+                kwin_pos_reports,
+                main_hidden_reported,
+                ..
+            }) = rpc.poll_live(
+                false,
+                true,
+                keys_list,
+                cfg.kps_show_rain,
+                cfg.kps_show_groups,
+                &cfg.kps_groups,
+                super::rain::rain_lifespan_secs(cfg),
+                graph_req,
+            ) {
+                *hs.shared.today.lock() = today;
+                hs.shared.set_input_status(input_ok, input_msg);
+                *hs.shared.remote_kwin_reports.lock() = kwin_pos_reports;
+                if main_hidden_reported {
+                    hs.shared.remote_main_hidden.store(true, Ordering::Relaxed);
+                }
+                (
+                    live.cur_kps,
+                    live.peak_kps,
+                    live.avg_kps,
+                    live.method,
+                    live.key_infos,
+                    live.rain,
+                    live.groups,
+                    live.graph_bars,
+                )
+            } else {
+                (
+                    0.0,
+                    0.0,
+                    0.0,
+                    crate::stats::KpsMethod::from_config(&cfg.kps_method),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                )
+            }
+        } else {
+            let mut kps = hs.shared.kps.lock();
+            let (cur, peak) = kps.get(&hs.today, kps_w);
+            let infos = kps.query_keys(keys_list, kps_w);
+            let method = kps.method();
+            let avg = if cfg.kps_show_avg { kps.avg() } else { 0.0 };
+            // 键雨：只取窗口内的按压区间（纯读，不存粒子状态）
+            let rain = if cfg.kps_show_rain {
+                let span = std::time::Duration::from_secs_f32(super::rain::rain_lifespan_secs(cfg));
+                kps.rain_spans(keys_list, span, std::time::Instant::now())
+            } else {
+                Vec::new()
+            };
+            // 分组 KPS：配置里写了分组且开了显示才算
+            let groups = if cfg.kps_show_groups {
+                let defs = crate::stats::parse_kps_groups(&cfg.kps_groups);
+                kps.query_groups(&defs, kps_w)
+            } else {
+                Vec::new()
+            };
+            (cur, peak, avg, method, infos, rain, groups, None)
+        };
     let color = if cur_kps >= 15.0 {
         Color32::from_rgb(0xFF, 0x47, 0x57)
     } else if cur_kps >= 8.0 {
@@ -485,6 +576,7 @@ fn kps_hud_data(hs: &HudShared, cfg: &Config, keys_list: &[String], kps_w: u32) 
         color,
         rain,
         groups,
+        graph_bars,
     }
 }
 
@@ -877,13 +969,25 @@ fn paint_kps_graph_area(
     );
     // 柱数由图的实际像素宽决定（柱宽固定 GRAPH_BAR_W 像素），
     // 每根柱 = 时间片（时长/柱数 秒）内的平均 KPS —— 片内图形完全静止
-    let mut kps_g = hs.shared.kps.lock();
     let bars = ((rect.width() / GRAPH_BAR_W).floor() as usize).max(1);
-    let hist: Vec<f32> = kps_g
-        .history_bars(Instant::now(), span_secs, bars)
-        .into_iter()
-        .map(|v| v as f32)
-        .collect();
+    let hist: Vec<f32> = if let Some(cached) = kd.graph_bars.as_ref().filter(|v| v.len() == bars) {
+        cached.clone()
+    } else if let Some(rpc) = hs.shared.rpc() {
+        match rpc.poll_live(false, true, &[], false, false, "", 0.0, Some((span_secs, bars))) {
+            Some(crate::ipc::UiResp::Live {
+                kps: Some(crate::ipc::LiveKpsData { graph_bars: Some(v), .. }),
+                ..
+            }) => v,
+            _ => vec![0.0; bars],
+        }
+    } else {
+        let mut kps_g = hs.shared.kps.lock();
+        kps_g
+            .history_bars(Instant::now(), span_secs, bars)
+            .into_iter()
+            .map(|v| v as f32)
+            .collect()
+    };
     let graph_max = hist.iter().copied().fold(0.0f32, f32::max);
     // KPS 图**恒定一个颜色**，不随当前 KPS 变色。
     //
@@ -1090,16 +1194,46 @@ fn apm_hud_data(
     cfg: &Config,
     s: &'static Strings,
 ) -> ApmHudData {
-    let (today_keys, today_clicks, today_dist_m) = {
-        let store = hs.shared.store.lock();
-        if let Some(entry) = store.days.get(&hs.today) {
-            (entry.keystrokes, entry.mouse_clicks(), hs.shared.px_to_meters(entry.mouse.move_px))
+    let (today_keys, today_clicks, today_dist_m, cur_apm, peak_apm) =
+        if let Some(rpc) = hs.shared.rpc() {
+            if let Some(crate::ipc::UiResp::Live {
+                today,
+                input_ok,
+                input_msg,
+                apm: Some(vals),
+                kwin_pos_reports,
+                main_hidden_reported,
+                ..
+            }) = rpc.poll_live(true, false, &[], false, false, "", 0.0, None)
+            {
+                *hs.shared.today.lock() = today;
+                hs.shared.set_input_status(input_ok, input_msg);
+                *hs.shared.remote_kwin_reports.lock() = kwin_pos_reports;
+                if main_hidden_reported {
+                    hs.shared.remote_main_hidden.store(true, Ordering::Relaxed);
+                }
+                *hs.shared.remote_apm_live.lock() = vals;
+                vals
+            } else {
+                *hs.shared.remote_apm_live.lock()
+            }
         } else {
-            (0, 0, 0.0)
-        }
-    };
-    let apm_w = hs.shared.apm_window_secs.load(Ordering::Relaxed);
-    let (cur_apm, peak_apm) = hs.shared.apm.lock().get(&hs.today, apm_w);
+            let (k, c, d) = {
+                let store = hs.shared.store.lock();
+                if let Some(entry) = store.days.get(&hs.today) {
+                    (
+                        entry.keystrokes,
+                        entry.mouse_clicks(),
+                        hs.shared.px_to_meters(entry.mouse.move_px),
+                    )
+                } else {
+                    (0, 0, 0.0)
+                }
+            };
+            let apm_w = hs.shared.apm_window_secs.load(Ordering::Relaxed);
+            let (cur, peak) = hs.shared.apm.lock().get(&hs.today, apm_w);
+            (k, c, d, cur, peak)
+        };
 
     let apm_color = if cur_apm >= 200 {
         Color32::from_rgb(0xFF, 0x55, 0x55)
@@ -1153,6 +1287,9 @@ impl App {
     fn start_kps_capture(&mut self) {
         self.shared.kps_capture_buf.lock().clear();
         self.shared.kps_capture_active.store(true, Ordering::Relaxed);
+        if let Some(rpc) = self.shared.rpc() {
+            rpc.set_kps_capture(true);
+        }
         self.kps_capturing = true;
     }
 
@@ -1161,6 +1298,9 @@ impl App {
         self.kps_capturing = false;
         self.shared.kps_capture_active.store(false, Ordering::Relaxed);
         self.shared.kps_capture_buf.lock().clear();
+        if let Some(rpc) = self.shared.rpc() {
+            rpc.set_kps_capture(false);
+        }
     }
 
     /// 悬浮窗位置三件事（每帧、每个 HUD 各一次）：
@@ -1184,7 +1324,7 @@ impl App {
         let idx = if is_apm { 0 } else { 1 };
         let saved = if is_apm { self.cfg.apm_hud_pos } else { self.cfg.kps_hud_pos };
         // KDE/Wayland：KWin 脚本上报的位置（带"是不是用户拖的"标记）；其他平台 None
-        let report = kde_hud_pos(idx);
+        let report = kde_hud_pos(idx, &self.shared);
 
         // ① 恢复：头三帧都发，刚建好的窗口可能吞掉第一份命令
         self.restore_hud_pos(ctx, vp_id, is_apm, saved, seen);
@@ -1329,6 +1469,10 @@ impl App {
         } else {
             cfg.kps_hud_pos = Some(pos);
         }
+        if let Some(rpc) = self.shared.rpc() {
+            rpc.update_config(cfg.clone(), true, true, true, None, false, None, false);
+            return;
+        }
         let _ = cfg.save(&self.cfg_path);
         // KDE/Wayland：恢复目标（KMC_TARGET）是编在 KWin 监听脚本里的，记忆变了要重载
         //（幂等：签名没变会跳过），否则「关闭 HUD 再打开」会回到旧位置
@@ -1361,8 +1505,12 @@ impl App {
         self.sync_hud_kwin_scripts();
         // KDE/Wayland：置顶完全靠 KWin 规则，winit 那个开关是空实现。
         // 所以改了「始终置顶」必须同步把规则里的 above 两行增/删。
-        #[cfg(target_os = "linux")]
-        crate::kwin::set_hud_above_public(self.cfg.hud_always_on_top);
+        if let Some(rpc) = self.shared.rpc() {
+            rpc.kwin(crate::ipc::KwinOp::SetHudAbove(self.cfg.hud_always_on_top));
+        } else {
+            #[cfg(target_os = "linux")]
+            crate::kwin::set_hud_above_public(self.cfg.hud_always_on_top);
+        }
     }
 
     /// 立即把 HUD 配置写盘（关闭设置窗 / 退出 / 关 HUD 时调用，不等防抖）。
@@ -1392,66 +1540,88 @@ impl App {
         self.shared
             .kps_window_ms
             .store(self.cfg.kps_window_ms, Ordering::Relaxed);
-        let mut kps = self.shared.kps.lock();
-        kps.set_monitored(&self.cfg.kps_key_layout().names());
-        kps.set_method(crate::stats::KpsMethod::from_config(&self.cfg.kps_method));
+        if self.shared.rpc().is_none() {
+            let mut kps = self.shared.kps.lock();
+            kps.set_monitored(&self.cfg.kps_key_layout().names());
+            kps.set_method(crate::stats::KpsMethod::from_config(&self.cfg.kps_method));
+        }
     }
 
     /// 落盘：把内存副本同步给面板/共享配置，再写回配置文件。
     fn persist_hud_cfg(&mut self) {
         self.publish_hud_cfg();
-        let _ = self.cfg_shared.lock().save(&self.cfg_path);
+        let cfg = self.cfg_shared.lock().clone();
+        if let Some(rpc) = self.shared.rpc() {
+            rpc.update_config(cfg, true, false, false, None, false, None, false);
+        } else {
+            let _ = cfg.save(&self.cfg_path);
+        }
     }
 
     /// 只更新内存中的共享配置与面板副本，不碰磁盘。
     fn publish_hud_cfg(&mut self) {
         copy_hud_fields(&self.cfg, &mut self.edit);
         self.edit.layout.keyboard_layout = self.cfg.layout.keyboard_layout.clone();
-        let mut cfg = self.cfg_shared.lock();
-        cfg.layout.keyboard_layout = self.cfg.layout.keyboard_layout.clone();
-        cfg.hud_apm_show = self.cfg.hud_apm_show;
-        cfg.hud_kps_show = self.cfg.hud_kps_show;
-        cfg.apm_window_secs = self.cfg.apm_window_secs;
-        cfg.kps_window_ms = self.cfg.kps_window_ms;
-        cfg.kps_keys = self.cfg.kps_keys.clone();
-        cfg.kps_key_count = self.cfg.kps_key_count;
-        cfg.kps_keys_by_count = self.cfg.kps_keys_by_count.clone();
-        cfg.kps_show_hits = self.cfg.kps_show_hits;
-        cfg.kps_show_max = self.cfg.kps_show_max;
-        cfg.kps_show_avg = self.cfg.kps_show_avg;
-        cfg.apm_show_keys = self.cfg.apm_show_keys;
-        cfg.apm_show_clicks = self.cfg.apm_show_clicks;
-        cfg.apm_show_dist = self.cfg.apm_show_dist;
-        cfg.apm_hud_opacity = self.cfg.apm_hud_opacity;
-        cfg.kps_hud_opacity = self.cfg.kps_hud_opacity;
-        cfg.kps_show_key_kps = self.cfg.kps_show_key_kps;
-        cfg.kps_scale = self.cfg.kps_scale;
-        cfg.kps_auto_width = self.cfg.kps_auto_width;
-        cfg.kps_method = self.cfg.kps_method.clone();
-        cfg.kps_key_count = self.cfg.kps_key_count;
-        cfg.kps_show_buttons = self.cfg.kps_show_buttons;
-        cfg.kps_show_stats = self.cfg.kps_show_stats;
-        cfg.kps_show_graph = self.cfg.kps_show_graph;
-        cfg.kps_graph_secs = self.cfg.kps_graph_secs;
-        cfg.kps_show_rain = self.cfg.kps_show_rain;
-        cfg.kps_rain_width_pct = self.cfg.kps_rain_width_pct;
-        cfg.kps_rain_speed = self.cfg.kps_rain_speed;
-        cfg.kps_rain_height = self.cfg.kps_rain_height;
-        cfg.kps_rain_opacity = self.cfg.kps_rain_opacity;
-        cfg.kps_rain_fade_pct = self.cfg.kps_rain_fade_pct;
-        cfg.kps_rain_color = self.cfg.kps_rain_color;
-        cfg.kps_key_bounce = self.cfg.kps_key_bounce;
-        cfg.kps_groups = self.cfg.kps_groups.clone();
-        cfg.kps_show_groups = self.cfg.kps_show_groups;
-        cfg.apm_scale = self.cfg.apm_scale;
-        cfg.apm_keep_in_screen = self.cfg.apm_keep_in_screen;
-        cfg.kps_keep_in_screen = self.cfg.kps_keep_in_screen;
-        cfg.hud_lock_pos = self.cfg.hud_lock_pos;
-        cfg.hud_always_on_top = self.cfg.hud_always_on_top;
+        let cfg_snapshot = {
+            let mut cfg = self.cfg_shared.lock();
+            cfg.layout.keyboard_layout = self.cfg.layout.keyboard_layout.clone();
+            cfg.hud_apm_show = self.cfg.hud_apm_show;
+            cfg.hud_kps_show = self.cfg.hud_kps_show;
+            cfg.apm_window_secs = self.cfg.apm_window_secs;
+            cfg.kps_window_ms = self.cfg.kps_window_ms;
+            cfg.kps_keys = self.cfg.kps_keys.clone();
+            cfg.kps_key_count = self.cfg.kps_key_count;
+            cfg.kps_keys_by_count = self.cfg.kps_keys_by_count.clone();
+            cfg.kps_show_hits = self.cfg.kps_show_hits;
+            cfg.kps_show_max = self.cfg.kps_show_max;
+            cfg.kps_show_avg = self.cfg.kps_show_avg;
+            cfg.apm_show_keys = self.cfg.apm_show_keys;
+            cfg.apm_show_clicks = self.cfg.apm_show_clicks;
+            cfg.apm_show_dist = self.cfg.apm_show_dist;
+            cfg.apm_hud_opacity = self.cfg.apm_hud_opacity;
+            cfg.kps_hud_opacity = self.cfg.kps_hud_opacity;
+            cfg.kps_show_key_kps = self.cfg.kps_show_key_kps;
+            cfg.kps_scale = self.cfg.kps_scale;
+            cfg.kps_auto_width = self.cfg.kps_auto_width;
+            cfg.kps_method = self.cfg.kps_method.clone();
+            cfg.kps_key_count = self.cfg.kps_key_count;
+            cfg.kps_show_buttons = self.cfg.kps_show_buttons;
+            cfg.kps_show_stats = self.cfg.kps_show_stats;
+            cfg.kps_show_graph = self.cfg.kps_show_graph;
+            cfg.kps_graph_secs = self.cfg.kps_graph_secs;
+            cfg.kps_show_rain = self.cfg.kps_show_rain;
+            cfg.kps_rain_width_pct = self.cfg.kps_rain_width_pct;
+            cfg.kps_rain_speed = self.cfg.kps_rain_speed;
+            cfg.kps_rain_height = self.cfg.kps_rain_height;
+            cfg.kps_rain_opacity = self.cfg.kps_rain_opacity;
+            cfg.kps_rain_fade_pct = self.cfg.kps_rain_fade_pct;
+            cfg.kps_rain_color = self.cfg.kps_rain_color;
+            cfg.kps_key_bounce = self.cfg.kps_key_bounce;
+            cfg.kps_groups = self.cfg.kps_groups.clone();
+            cfg.kps_show_groups = self.cfg.kps_show_groups;
+            cfg.apm_scale = self.cfg.apm_scale;
+            cfg.apm_keep_in_screen = self.cfg.apm_keep_in_screen;
+            cfg.kps_keep_in_screen = self.cfg.kps_keep_in_screen;
+            cfg.hud_lock_pos = self.cfg.hud_lock_pos;
+            cfg.hud_always_on_top = self.cfg.hud_always_on_top;
+            cfg.clone()
+        };
+        if let Some(rpc) = self.shared.rpc() {
+            rpc.update_config(cfg_snapshot, false, false, false, None, false, None, false);
+        }
     }
 
     /// KDE/Wayland：屏幕内限制的开关或记忆位置变了，要重载 HUD 监听脚本（幂等，没变就跳过）。
     fn sync_hud_kwin_scripts(&mut self) {
+        if let Some(rpc) = self.shared.rpc() {
+            rpc.kwin(crate::ipc::KwinOp::SyncHudListener {
+                apm_clamp: self.cfg.apm_keep_in_screen,
+                kps_clamp: self.cfg.kps_keep_in_screen,
+                apm_pos: self.cfg.apm_hud_pos,
+                kps_pos: self.cfg.kps_hud_pos,
+            });
+            return;
+        }
         #[cfg(target_os = "linux")]
         crate::kwin::sync_hud_listener(
             self.cfg.apm_keep_in_screen,
@@ -1655,7 +1825,11 @@ impl App {
             self.apply_hud_cfg();
         }
         if act.reset_peak {
-            self.shared.apm.lock().reset_peak();
+            if let Some(rpc) = self.shared.rpc() {
+                rpc.reset_apm_peak();
+            } else {
+                self.shared.apm.lock().reset_peak();
+            }
         }
         if act.open_main {
             show_window_now(&self.shared, ctx, self.cfg.keep_on_top);
@@ -2061,7 +2235,13 @@ impl App {
         // 「设置键位」捕获中：显示进度 + 已捕获的键 + 取消（凑满 N 个就自动写入）
         if self.kps_capturing {
             let need = self.cfg.kps_key_count.max(1) as usize;
-            let captured = self.shared.kps_capture_buf.lock().clone();
+            let captured = if let Some(rpc) = self.shared.rpc() {
+                let v = rpc.poll_kps_capture();
+                *self.shared.kps_capture_buf.lock() = v.clone();
+                v
+            } else {
+                self.shared.kps_capture_buf.lock().clone()
+            };
             ui.horizontal(|ui| {
                 ui.label(
                     egui::RichText::new(s.kps_capture_prompt)
@@ -2340,18 +2520,22 @@ impl App {
             self.apply_hud_cfg();
         }
         if act.reset_counts || act.reset_peak || act.reset_graph || act.reset_all {
-            let mut kps = self.shared.kps.lock();
-            if act.reset_all {
-                kps.reset_all();
+            if let Some(rpc) = self.shared.rpc() {
+                rpc.reset_kps(act.reset_peak, act.reset_counts, act.reset_graph, act.reset_all);
             } else {
-                if act.reset_counts {
-                    kps.reset_counts();
-                }
-                if act.reset_peak {
-                    kps.reset_peak();
-                }
-                if act.reset_graph {
-                    kps.reset_graph();
+                let mut kps = self.shared.kps.lock();
+                if act.reset_all {
+                    kps.reset_all();
+                } else {
+                    if act.reset_counts {
+                        kps.reset_counts();
+                    }
+                    if act.reset_peak {
+                        kps.reset_peak();
+                    }
+                    if act.reset_graph {
+                        kps.reset_graph();
+                    }
                 }
             }
         }
@@ -2852,11 +3036,14 @@ pub(crate) fn clamp_hud_pos(pos: (f32, f32), size: (f32, f32), monitor: (f32, f3
 /// KDE/Wayland 下 KWin 监听脚本上报的最新 HUD 位置：`(x, y, 是否用户拖动过)`。
 /// 其他平台恒为 None（winit 自己就能读位置）。
 #[cfg(target_os = "linux")]
-fn kde_hud_pos(idx: usize) -> Option<(f32, f32, bool)> {
+fn kde_hud_pos(idx: usize, shared: &Shared) -> Option<(f32, f32, bool)> {
+    if shared.rpc().is_some() {
+        return shared.remote_kwin_reports.lock()[idx];
+    }
     crate::kwin::hud_pos_reports()[idx].map(|r| (r.pos.0, r.pos.1, r.user_moved))
 }
 #[cfg(not(target_os = "linux"))]
-fn kde_hud_pos(_idx: usize) -> Option<(f32, f32, bool)> {
+fn kde_hud_pos(_idx: usize, _shared: &Shared) -> Option<(f32, f32, bool)> {
     None
 }
 

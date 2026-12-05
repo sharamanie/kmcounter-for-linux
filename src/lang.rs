@@ -1,6 +1,8 @@
 //! 界面文案（中/英），对应原版的 MultiLanguage 段。
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Lang {
     Zh,
     En,

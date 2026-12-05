@@ -130,9 +130,24 @@ impl App {
                         ui.strong(egui::RichText::new(s.welcome_main).color(TEXT));
                         if ui.button("×").clicked() {
                             self.welcome = false;
+                            self.cfg.welcome_shown = true;
+                            self.edit.welcome_shown = true;
                             let mut cfg = self.cfg_shared.lock();
                             cfg.welcome_shown = true;
-                            let _ = cfg.save(&self.cfg_path);
+                            if let Some(rpc) = self.shared.rpc() {
+                                rpc.update_config(
+                                    cfg.clone(),
+                                    true,
+                                    false,
+                                    false,
+                                    None,
+                                    false,
+                                    None,
+                                    false,
+                                );
+                            } else {
+                                let _ = cfg.save(&self.cfg_path);
+                            }
                         }
                     });
                     ui.label(egui::RichText::new(s.welcome_sub).color(TEXT));

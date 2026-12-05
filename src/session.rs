@@ -91,6 +91,7 @@ fn save_and_exit(shared: &Arc<Shared>, cfg: &Arc<Mutex<Config>>, stats_path: &Pa
         log::error!("关机前保存统计数据失败: {e}");
     }
     let _ = cfg.lock().save(cfg_path);
+    crate::daemon::cleanup_runtime_socket();
     crate::force_exit()
 }
 

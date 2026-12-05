@@ -57,16 +57,23 @@ pub(crate) fn is_parked(shared: &Arc<Shared>) -> bool {
 /// 收起窗口到托盘（三个平台三条路，见模块头部的表）。
 pub fn hide_window(shared: &Arc<Shared>, ctx: &egui::Context) {
     shared.ui_hidden.store(true, Ordering::Relaxed);
+    if let Some(rpc) = shared.rpc() {
+        rpc.set_ui_hidden(true);
+    }
     if is_wayland() {
         // Wayland 下 winit 的 set_visible 是空实现、最小化又会让事件循环停摆，
         // 所以只做两件事：标记状态 + 让 KWin 把窗口透明化并压到最底层。
         // 缩尺寸不在这里发：一次性命令会被丢（第 1 帧窗口还没定型），
         // 交给 [`parked_tick`] 每帧重试。
-        #[cfg(target_os = "linux")]
-        std::thread::spawn(|| {
-            crate::kwin::park_main_window();
-            crate::kwin::clear_keep_above();
-        });
+        if let Some(rpc) = shared.rpc() {
+            rpc.kwin(crate::ipc::KwinOp::ParkMain);
+        } else {
+            #[cfg(target_os = "linux")]
+            std::thread::spawn(|| {
+                crate::kwin::park_main_window();
+                crate::kwin::clear_keep_above();
+            });
+        }
         log::info!("窗口已收起到托盘（停放：保持 mapped，HUD 继续更新）");
     } else {
         #[cfg(windows)]
@@ -96,6 +103,9 @@ fn show_window_impl(
     keep_on_top: bool,
 ) {
     shared.ui_hidden.store(false, Ordering::Relaxed);
+    if let Some(rpc) = shared.rpc() {
+        rpc.set_ui_hidden(false);
+    }
     let send = |c: egui::ViewportCommand| match target {
         Some(vp) => ctx.send_viewport_cmd_to(vp, c),
         None => ctx.send_viewport_cmd(c),
@@ -111,13 +121,18 @@ fn show_window_impl(
         // 无论窗口是最小化、被停放还是被其他窗口挡住，都交给 KWin 脚本（异步执行）。
         // **必须解除停放**（不透明 + 回正常层级 + 撤销最小化）：只取消最小化的话，窗口
         // 虽然"恢复了"却还是全透明 + 32px 高 + 压在最底层 —— 看起来就是"点了没反应"（踩过）。
-        #[cfg(target_os = "linux")]
-        std::thread::spawn(move || {
-            crate::kwin::unpark_main_window(keep_on_top);
-            crate::kwin::unminimize_activate(keep_on_top);
-        });
-        #[cfg(not(target_os = "linux"))]
-        let _ = keep_on_top; // 非 Linux 没有 KWin 置顶逻辑
+        if let Some(rpc) = shared.rpc() {
+            rpc.kwin(crate::ipc::KwinOp::UnparkMain { keep_on_top });
+            rpc.kwin(crate::ipc::KwinOp::UnminimizeActivate { keep_on_top });
+        } else {
+            #[cfg(target_os = "linux")]
+            std::thread::spawn(move || {
+                crate::kwin::unpark_main_window(keep_on_top);
+                crate::kwin::unminimize_activate(keep_on_top);
+            });
+            #[cfg(not(target_os = "linux"))]
+            let _ = keep_on_top; // 非 Linux 没有 KWin 置顶逻辑
+        }
     }
     // Windows：直接调 Win32 显示/激活（隐藏状态下渲染循环可能停摆，等不到 egui 命令）
     #[cfg(windows)]

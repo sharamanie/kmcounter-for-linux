@@ -4,19 +4,31 @@
 //! 若把命令处理放在渲染循环里，「退出」在窗口最小化时就会失效（关不掉的坑）。
 //! 因此这里用独立线程消费命令：退出路径直接保存并立即终止进程。
 
+#[cfg(any(test, feature = "softshot"))]
 use crate::config::Config;
+#[cfg(any(test, feature = "softshot"))]
 use crate::stats::Shared;
+#[cfg(any(test, feature = "softshot"))]
 use crate::tray::TrayCmd;
+#[cfg(any(test, feature = "softshot"))]
 use eframe::egui;
+#[cfg(any(test, feature = "softshot"))]
 use parking_lot::Mutex;
+#[cfg(any(test, feature = "softshot"))]
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+#[cfg(any(test, feature = "softshot"))]
+use std::sync::atomic::Ordering;
+#[cfg(any(test, feature = "softshot"))]
 use std::sync::mpsc::{Receiver, Sender};
+#[cfg(any(test, feature = "softshot"))]
 use std::sync::Arc;
 
 /// 跨线程 UI 请求标志（托盘 → GUI 渲染循环）
 #[derive(Default)]
 pub struct UiFlags {
+    /// 请求显示主窗口（IPC 唤醒已停放的 `--ui` 时使用）
+    pub show_main: AtomicBool,
     /// 请求打开设置面板
     pub want_settings: AtomicBool,
     /// 调试：允许定时切页
@@ -31,8 +43,13 @@ pub struct UiFlags {
     pub toggle_apm_hud: AtomicBool,
     /// 托盘请求切换 KPS 悬浮窗
     pub toggle_kps_hud: AtomicBool,
+    /// 守护进程通知 `--ui` 退出（不再反过来通知守护进程退出）
+    pub quit_from_daemon: AtomicBool,
+    /// 守护进程同步更新后的 Config（如托盘切换了开机启动）
+    pub cfg_sync: parking_lot::Mutex<Option<crate::config::Config>>,
 }
 
+#[cfg(any(test, feature = "softshot"))]
 pub struct Controller {
     pub shared: Arc<Shared>,
     pub cfg: Arc<Mutex<Config>>,
@@ -43,7 +60,8 @@ pub struct Controller {
     pub tray_ctl: Option<Sender<TrayCmd>>,
 }
 
-/// 启动控制线程
+/// 启动控制线程（测试与 `softshot` 模式仍保留单进程直连入口）
+#[cfg(any(test, feature = "softshot"))]
 pub fn spawn(ctl: Controller, rx: Receiver<TrayCmd>, ctx: egui::Context, show_request_path: std::path::PathBuf) {
     // 二次启动“叫回窗口”：独立线程轮询请求文件（渲染帧在被遮挡/收起时可能停止，不能依赖）
     let ctl_flags = ctl.flags.clone();
@@ -149,6 +167,7 @@ pub fn spawn(ctl: Controller, rx: Receiver<TrayCmd>, ctx: egui::Context, show_re
 }
 
 /// 显示并聚焦窗口（若处于收起状态则先恢复尺寸）
+#[cfg(any(test, feature = "softshot"))]
 fn show_window(shared: &Arc<Shared>, ctx: &egui::Context, keep_on_top: bool) {
     crate::gui::show_window_now(shared, ctx, keep_on_top);
 }
